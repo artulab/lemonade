@@ -3811,6 +3811,21 @@ if(BUILD_TESTING AND EXISTS "${_CLUSTER_SETTINGS_TEST_SRC}")
     add_cpp_ci_test(ClusterSettingsTest CI ON COMMAND test_cluster_settings)
 endif()
 
+set(_RPC_SERVER_PROCESS_TEST_SRC "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_rpc_server_process.cpp")
+if(BUILD_TESTING AND EXISTS "${_RPC_SERVER_PROCESS_TEST_SRC}")
+    add_executable(test_rpc_server_process test/cpp/test_rpc_server_process.cpp)
+    target_link_libraries(test_rpc_server_process PRIVATE lemonade-server-core)
+    add_cpp_ci_test(RpcServerProcessTest CI ON COMMAND test_rpc_server_process)
+endif()
+
+# Needs an installed llama.cpp backend; see the comment at the top of the source.
+set(_RPC_SERVER_PROCESS_LIVE_TEST_SRC "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_rpc_server_process_live.cpp")
+if(BUILD_TESTING AND EXISTS "${_RPC_SERVER_PROCESS_LIVE_TEST_SRC}")
+    add_executable(test_rpc_server_process_live test/cpp/test_rpc_server_process_live.cpp)
+    target_link_libraries(test_rpc_server_process_live PRIVATE lemonade-server-core)
+    add_cpp_ci_test(RpcServerProcessLiveTest CI OFF COMMAND test_rpc_server_process_live)
+endif()
+
 set(_LOG_ROTATION_TEST_SRC "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_log_rotation.cpp")
 if(BUILD_TESTING AND EXISTS "${_LOG_ROTATION_TEST_SRC}")
     add_executable(test_log_rotation test/cpp/test_log_rotation.cpp)
