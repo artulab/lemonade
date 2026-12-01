@@ -9,6 +9,7 @@ using lemon::CLIParser;
 using lemon::ServerConfig;
 using lemon::cluster::ClusterRole;
 using lemon::cluster::ClusterSettings;
+using lemon::cluster::to_string;
 using lemon::cluster::validate_cluster_settings;
 
 static int passed = 0;
@@ -94,6 +95,27 @@ static void test_validation() {
     s = {};
     s.node_name = "node-a";
     check(contains(validate_cluster_settings(s), "--name"), "standalone with a name fails");
+
+    const std::vector<std::string> bad_names = {"a,b", "has space", "x/y", std::string(65, 'n')};
+    for (const std::string& bad : bad_names) {
+        s = {};
+        s.role = ClusterRole::Coordinator;
+        s.node_name = bad;
+        check(contains(validate_cluster_settings(s), "--name must be"), "invalid coordinator name fails");
+    }
+    s = {};
+    s.role = ClusterRole::Worker;
+    s.controller_url = "http://10.0.0.1:13305";
+    s.join_token = "t";
+    s.node_name = "gpu node";
+    check(contains(validate_cluster_settings(s), "--name must be"), "invalid worker name fails");
+    s.node_name = "rad-aus-halo-16.example_1";
+    check(validate_cluster_settings(s).empty(), "name with letters, digits, '.', '_' and '-' is valid");
+
+    check(std::string(to_string(ClusterRole::Standalone)) == "standalone" &&
+              std::string(to_string(ClusterRole::Coordinator)) == "coordinator" &&
+              std::string(to_string(ClusterRole::Worker)) == "worker",
+          "roles have their flag names");
 }
 
 static void test_parser() {
@@ -115,6 +137,7 @@ static void test_parser() {
 
     check(!parse({"--role", "leader"}).ok, "unknown role fails");
     check(!parse({"--role", "1"}).ok, "numeric role fails");
+    check(!parse({"--role", "coordinator", "--name", "a,b"}).ok, "invalid --name fails at parse time");
     check(!parse({"--role", "worker"}).ok, "worker without controller or token fails");
     check(!parse({"--role", "coordinator", "--controller", "http://x:1"}).ok,
           "coordinator with --controller fails");

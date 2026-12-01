@@ -1,9 +1,12 @@
 #include "lemon/server.h"
 
+#include <stdexcept>
+
 #include <lemon/utils/aixlog.hpp>
 
 #include "lemon/backend_manager.h"
 #include "lemon/cloud_provider_registry.h"
+#include "lemon/cluster/node_registry.h"
 #include "lemon/jobs/job_manager.h"
 #include "lemon/model_manager.h"
 #include "lemon/router.h"
@@ -20,7 +23,12 @@
 #include "lemon/server/web_ui.h"
 #include "lemon/system_metrics_platform.h"
 #include "lemon/utils/http_client.h"
+#include "lemon/version.h"
 #include "telemetry.h"
+
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 namespace lemon {
 
@@ -42,10 +50,24 @@ void register_internal_routes(RouteRegistry& registry, ServerContext& ctx);
 void register_ollama_routes(RouteRegistry& registry, ServerContext& ctx);
 void register_anthropic_routes(RouteRegistry& registry, ServerContext& ctx);
 void register_mcp_routes(RouteRegistry& registry, ServerContext& ctx);
+void register_cluster_routes(RouteRegistry& registry, ServerContext& ctx);
+
+namespace {
+
+std::string local_hostname() {
+    char buffer[256] = {};
+    if (gethostname(buffer, sizeof(buffer) - 1) != 0) {
+        return "";
+    }
+    return buffer;
+}
+
+} // namespace
 
 Server::Server(std::shared_ptr<RuntimeConfig> config,
                const std::string& cache_dir,
-               const std::string& config_dir)
+               const std::string& config_dir,
+               const cluster::ClusterSettings& cluster_settings)
     : config_(config), config_dir_(config_dir) {
     ctx_.server = this;
     ctx_.config = config_.get();
@@ -121,6 +143,23 @@ Server::Server(std::shared_ptr<RuntimeConfig> config,
         cache_dir, config_dir, lemon::jobs::build_op_registry(JobOps::build(ctx_)));
     ctx_.job_manager = job_manager_.get();
 
+    if (cluster_settings.role == cluster::ClusterRole::Coordinator) {
+        const std::string local_name = cluster_settings.node_name.empty()
+            ? local_hostname() : cluster_settings.node_name;
+        if (!cluster::is_valid_node_name(local_name)) {
+            throw std::runtime_error("The hostname '" + local_name +
+                                     "' is not a valid cluster node name; pass --name with " +
+                                     cluster::kNodeNameRule);
+        }
+        cluster::NodeRegistryOptions options;
+        options.local_name = local_name;
+        options.local_address = config_->host();
+        options.lemonade_version = LEMON_VERSION_STRING;
+        node_registry_ = std::make_unique<cluster::NodeRegistry>(std::move(options));
+        ctx_.node_registry = node_registry_.get();
+        LOG(INFO, "Server") << "Cluster coordinator: local node '" << local_name << "'" << std::endl;
+    }
+
     LOG(DEBUG, "Server") << "Debug logging enabled - subprocess output will be visible" << std::endl;
 
     registry_ = std::make_unique<RouteRegistry>();
@@ -145,6 +184,9 @@ Server::Server(std::shared_ptr<RuntimeConfig> config,
     register_ollama_routes(*registry_, ctx_);
     register_anthropic_routes(*registry_, ctx_);
     register_mcp_routes(*registry_, ctx_);
+    if (node_registry_) {
+        register_cluster_routes(*registry_, ctx_);
+    }
 
     middleware_ = std::make_unique<RequestMiddleware>(config_.get(), registry_.get());
     web_ui_ = std::make_unique<WebUi>(ctx_);
@@ -228,6 +270,10 @@ void Server::run() {
 
 void Server::stop() {
     std::lock_guard<std::mutex> lock(stop_mutex_);
+    // Release waiting cluster polls first; the listener waits for its handlers.
+    if (node_registry_) {
+        node_registry_->shutdown();
+    }
     if (listener_->stop()) {
         LOG(INFO, "Server") << "Unloading models and stopping backend servers..." << std::endl;
         try {

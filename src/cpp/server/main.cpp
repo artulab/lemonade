@@ -187,6 +187,10 @@ int main(int argc, char** argv) {
         if (cli_config.broadcast.has_value()) {
             config->set_broadcast_override(cli_config.broadcast);
         }
+        // A worker is found through its coordinator, not the discovery beacon.
+        if (cli_config.cluster.role == cluster::ClusterRole::Worker) {
+            config->set_broadcast_override(false);
+        }
         if (!cli_config.log_file.empty()) {
             config->set_log_file_override(cli_config.log_file);
         }
@@ -216,6 +220,9 @@ int main(int argc, char** argv) {
         LOG(INFO) << "  Log file mode: " << config->log_file() << std::endl;
         LOG(INFO) << "  Log max file size: " << config->log_max_file_size_mb() << " MB" << std::endl;
         LOG(INFO) << "  Log max files: " << config->log_max_files() << std::endl;
+        if (cli_config.cluster.role != cluster::ClusterRole::Standalone) {
+            LOG(INFO) << "  Cluster role: " << cluster::to_string(cli_config.cluster.role) << std::endl;
+        }
         if (!config->extra_models_dir().empty()) {
             LOG(INFO) << "  Extra models dir: " << config->extra_models_dir() << std::endl;
         }
@@ -237,7 +244,7 @@ int main(int argc, char** argv) {
             LOG(INFO) << "  Telemetry: disabled" << std::endl;
         }
 
-        Server server(config, cli_config.cache_dir, cli_config.config_dir);
+        Server server(config, cli_config.cache_dir, cli_config.config_dir, cli_config.cluster);
 
         g_server_instance = &server;
         std::signal(SIGINT, signal_handler);

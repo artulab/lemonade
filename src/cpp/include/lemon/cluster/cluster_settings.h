@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -14,6 +15,26 @@ struct ClusterSettings {
     std::string controller_url;  // Worker only: coordinator base URL
     std::string join_token;      // Worker only
 };
+
+inline const char* to_string(ClusterRole role) {
+    switch (role) {
+        case ClusterRole::Coordinator: return "coordinator";
+        case ClusterRole::Worker: return "worker";
+        case ClusterRole::Standalone: break;
+    }
+    return "standalone";
+}
+
+// Node names appear in comma-separated node lists, so they are kept to a safe set.
+inline bool is_valid_node_name(const std::string& name) {
+    if (name.empty() || name.size() > 64) return false;
+    return std::all_of(name.begin(), name.end(), [](unsigned char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+               c == '.' || c == '_' || c == '-';
+    });
+}
+
+constexpr const char* kNodeNameRule = "1-64 characters from A-Z, a-z, 0-9, '.', '_' and '-'";
 
 // Returns an empty string when the settings are valid, otherwise a message
 // naming every offending flag.
@@ -42,6 +63,9 @@ inline std::string validate_cluster_settings(const ClusterSettings& s) {
             }
             break;
         }
+    }
+    if (s.role != ClusterRole::Standalone && !s.node_name.empty() && !is_valid_node_name(s.node_name)) {
+        problems.push_back(std::string("--name must be ") + kNodeNameRule);
     }
 
     std::string message;

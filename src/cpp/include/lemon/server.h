@@ -17,6 +17,7 @@
 
 #include <httplib.h>
 
+#include "lemon/cluster/cluster_settings.h"
 #include "lemon/runtime_config.h"
 #include "lemon/server/server_context.h"
 
@@ -29,7 +30,8 @@ class Server {
 public:
     Server(std::shared_ptr<RuntimeConfig> config,
            const std::string& cache_dir,
-           const std::string& config_dir);
+           const std::string& config_dir,
+           const cluster::ClusterSettings& cluster_settings = {});
 
     ~Server();
 
@@ -77,6 +79,7 @@ private:
     std::unique_ptr<ModelLoader> model_loader_;
     std::unique_ptr<DownloadManager> downloads_;
     std::unique_ptr<jobs::JobManager> job_manager_;
+    std::unique_ptr<cluster::NodeRegistry> node_registry_;
     ServerContext ctx_;
     std::unique_ptr<ConfigEffects> config_effects_;
     std::unique_ptr<RouteRegistry> registry_;

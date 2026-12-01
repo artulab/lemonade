@@ -214,6 +214,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     if (cli_config.log_max_files != -1) {
         runtime_config->set_log_max_files_override(cli_config.log_max_files);
     }
+    // A worker is found through its coordinator, not the discovery beacon.
+    if (cli_config.cluster.role == lemon::cluster::ClusterRole::Worker) {
+        runtime_config->set_broadcast_override(false);
+    }
 
     lemon::utils::set_models_dir(runtime_config->models_dir());
 
@@ -232,9 +236,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     // Start server on background thread
     std::string cache_dir = cli_config.cache_dir;
     std::string config_dir = cli_config.config_dir;
-    std::thread server_thread([runtime_config, cache_dir, config_dir]() {
+    lemon::cluster::ClusterSettings cluster_settings = cli_config.cluster;
+    std::thread server_thread([runtime_config, cache_dir, config_dir, cluster_settings]() {
         try {
-            lemon::Server server(runtime_config, cache_dir, config_dir);
+            lemon::Server server(runtime_config, cache_dir, config_dir, cluster_settings);
             server.run();
         } catch (const std::exception& e) {
             MessageBoxA(NULL, e.what(), "Lemonade Server Error", MB_OK | MB_ICONERROR);

@@ -5,6 +5,7 @@
 #include <random>
 #include <stdexcept>
 #include <utility>
+#include "lemon/cluster/cluster_settings.h"
 
 namespace lemon {
 namespace cluster {
@@ -35,15 +36,6 @@ bool constant_time_equals(const std::string& a, const std::string& b) {
         diff |= static_cast<unsigned char>(a[i] ^ b[i]);
     }
     return diff == 0;
-}
-
-// Names appear in comma-separated node lists, so they are kept to a safe set.
-bool valid_node_name(const std::string& name) {
-    if (name.empty() || name.size() > 64) return false;
-    return std::all_of(name.begin(), name.end(), [](unsigned char c) {
-        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-               c == '.' || c == '_' || c == '-';
-    });
 }
 
 constexpr size_t kTokenBytes = 32;
@@ -126,9 +118,9 @@ EnrollResult NodeRegistry::enroll(const std::string& join_token, const std::stri
                          options_.lemonade_version;
         return result;
     }
-    if (!valid_node_name(name)) {
+    if (!is_valid_node_name(name)) {
         result.error = EnrollError::InvalidName;
-        result.message = "node name must be 1-64 characters from A-Z, a-z, 0-9, '.', '_' and '-'";
+        result.message = std::string("node name must be ") + kNodeNameRule;
         return result;
     }
 
