@@ -16,6 +16,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 
@@ -127,6 +128,11 @@ class LemondProcess:
     def get(self, path, key=None, timeout=10):
         return requests.get(self.url(path), headers=self.headers(key), timeout=timeout)
 
+    def post(self, path, body=None, key=None, timeout=10):
+        return requests.post(
+            self.url(path), json=body, headers=self.headers(key), timeout=timeout
+        )
+
     def log_text(self):
         if not self._log.closed:
             self._log.flush()
@@ -219,6 +225,39 @@ class ClusterTests(unittest.TestCase):
         self.assertEqual(r.status_code, 200, r.text)
         return {route["id"]: route for route in r.json()}
 
+    def create_token(self, server, ttl_seconds=None, key=None):
+        body = {} if ttl_seconds is None else {"ttl_seconds": ttl_seconds}
+        r = server.post("/internal/cluster/tokens", body, key=key)
+        self.assertEqual(r.status_code, 200, r.text)
+        return r.json()
+
+    def enroll(self, server, token, name, version=None):
+        return server.post(
+            "/cluster/enroll",
+            {
+                "token": token,
+                "name": name,
+                "lemonade_version": version or lemond_version(),
+            },
+        )
+
+    def enroll_ok(self, server, token, name):
+        r = self.enroll(server, token, name)
+        self.assertEqual(r.status_code, 200, r.text)
+        return r.json()
+
+    def poll(self, server, node, body=None, token=None, timeout=10):
+        return server.post(
+            f"/cluster/nodes/{node['node_id']}/poll",
+            {"wait_seconds": 0} if body is None else body,
+            key=node["node_token"] if token is None else token,
+            timeout=timeout,
+        )
+
+    def node_named(self, server, name):
+        nodes = server.get("/internal/cluster/nodes").json()["nodes"]
+        return next((n for n in nodes if n["name"] == name), None)
+
     def test_coordinator_lists_its_local_node(self):
         server = self.start(["--role", "coordinator", "--name", "node-a"])
         r = server.get("/internal/cluster/nodes")
@@ -258,9 +297,19 @@ class ClusterTests(unittest.TestCase):
         coordinator_routes = self.route_ids(coordinator)
         added = set(coordinator_routes) - set(standalone_routes)
         removed = set(standalone_routes) - set(coordinator_routes)
-        self.assertEqual(added, {"cluster.nodes"})
+        self.assertEqual(
+            added,
+            {
+                "cluster.nodes",
+                "cluster.tokens_create",
+                "cluster.tokens_revoke",
+                "cluster.enroll",
+                "cluster.poll",
+            },
+        )
         self.assertEqual(removed, set())
-        self.assertTrue(coordinator_routes["cluster.nodes"]["experimental"])
+        for route_id in added:
+            self.assertTrue(coordinator_routes[route_id]["experimental"], route_id)
         for route_id, route in standalone_routes.items():
             self.assertEqual(coordinator_routes[route_id], route, route_id)
 
@@ -318,6 +367,137 @@ class ClusterTests(unittest.TestCase):
                 output = result.stdout + result.stderr
                 self.assertNotEqual(result.returncode, 0, output)
                 self.assertIn(message, output)
+
+    def test_standalone_serves_no_worker_routes(self):
+        server = self.start()
+        self.assertEqual(server.post("/cluster/enroll", {}).status_code, 404)
+        self.assertEqual(server.post("/cluster/nodes/x/poll", {}).status_code, 404)
+
+    def test_join_tokens(self):
+        server = self.start(["--role", "coordinator"])
+        forever = self.create_token(server)
+        self.assertRegex(forever["token"], r"^[0-9a-f]{64}$")
+        self.assertIsNone(forever["expires_in_seconds"])
+        self.assertEqual(self.create_token(server, 600)["expires_in_seconds"], 600)
+        r = server.post("/internal/cluster/tokens", {"ttl_seconds": -1})
+        self.assertEqual(r.status_code, 400, r.text)
+
+    def test_enrolled_worker_appears_in_the_node_list(self):
+        server = self.start(["--role", "coordinator", "--name", "node-a"])
+        token = self.create_token(server)["token"]
+        node = self.enroll_ok(server, token, "node-b")
+        self.assertRegex(node["node_token"], r"^[0-9a-f]{64}$")
+        self.assertGreater(node["poll_seconds"], 0)
+        self.assertGreater(node["lease_seconds"], node["poll_seconds"])
+        listed = self.node_named(server, "node-b")
+        self.assertIsNotNone(listed)
+        self.assertEqual(listed["id"], node["node_id"])
+        self.assertEqual(listed["address"], HOST)
+        self.assertEqual(listed["state"], "online")
+        self.assertFalse(listed["local"])
+        self.assertEqual(listed["lemonade_version"], lemond_version())
+
+    def test_enrollment_errors(self):
+        server = self.start(["--role", "coordinator", "--name", "node-a"])
+        token = self.create_token(server)["token"]
+        self.enroll_ok(server, token, "node-b")
+        self.enroll_ok(server, token, "node-c")  # one token admits many nodes
+        cases = [
+            ("0" * 64, "node-d", None, 401),
+            (token, "node-d", "0.0.0-other", 409),
+            (token, "node-b", None, 409),  # held by an online node
+            (token, "node-a", None, 409),  # the coordinator's own name
+            (token, "a,b", None, 400),
+        ]
+        for case_token, name, version, status in cases:
+            with self.subTest(name=name, version=version):
+                r = self.enroll(server, case_token, name, version)
+                self.assertEqual(r.status_code, status, r.text)
+
+    def test_revoked_token(self):
+        server = self.start(["--role", "coordinator"])
+        token = self.create_token(server)["token"]
+        node = self.enroll_ok(server, token, "node-b")
+        revoke = "/internal/cluster/tokens/revoke"
+        self.assertEqual(server.post(revoke, {"token": token}).status_code, 204)
+        self.assertEqual(self.enroll(server, token, "node-c").status_code, 401)
+        self.assertEqual(server.post(revoke, {"token": token}).status_code, 404)
+        self.assertEqual(self.poll(server, node).status_code, 200)
+
+    def test_token_with_a_ttl_expires(self):
+        server = self.start(["--role", "coordinator"])
+        token = self.create_token(server, ttl_seconds=1)["token"]
+        time.sleep(2)
+        self.assertEqual(self.enroll(server, token, "node-b").status_code, 401)
+
+    def test_poll(self):
+        server = self.start(["--role", "coordinator"])
+        node = self.enroll_ok(server, self.create_token(server)["token"], "node-b")
+        status = {"processes": [{"type": "rpc_start", "pid": 42, "running": True}]}
+
+        started = time.time()
+        r = self.poll(server, node, {"status": status, "wait_seconds": 0})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json(), {"operations": []})
+        self.assertLess(time.time() - started, 2)
+        self.assertEqual(self.node_named(server, "node-b")["status"], status)
+
+        started = time.time()
+        r = self.poll(server, node, {"wait_seconds": 1})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertGreaterEqual(time.time() - started, 0.9)
+
+        r = self.poll(server, node, {"results": [{"id": "op-1"}]})
+        self.assertEqual(r.status_code, 400, r.text)
+        r = self.poll(server, node, {"wait_seconds": -1})
+        self.assertEqual(r.status_code, 400, r.text)
+
+    def test_poll_requires_the_node_token(self):
+        server = self.start(["--role", "coordinator"])
+        token = self.create_token(server)["token"]
+        node_b = self.enroll_ok(server, token, "node-b")
+        node_c = self.enroll_ok(server, token, "node-c")
+        self.assertEqual(self.poll(server, node_b, token="0" * 64).status_code, 401)
+        self.assertEqual(self.poll(server, node_b, token="").status_code, 401)
+        self.assertEqual(
+            self.poll(server, node_b, token=node_c["node_token"]).status_code, 401
+        )
+        unknown = {"node_id": "node-unknown", "node_token": node_b["node_token"]}
+        self.assertEqual(self.poll(server, unknown).status_code, 401)
+
+    def test_admin_key_guards_token_routes_but_not_worker_routes(self):
+        key = "cluster-test-admin-key"
+        server = self.start(
+            ["--role", "coordinator"], env={"LEMONADE_ADMIN_API_KEY": key}
+        )
+        self.assertEqual(server.post("/internal/cluster/tokens", {}).status_code, 401)
+        r = server.post("/internal/cluster/tokens/revoke", {"token": "x"})
+        self.assertEqual(r.status_code, 401)
+        token = self.create_token(server, key=key)["token"]
+        node = self.enroll_ok(server, token, "node-b")
+        self.assertEqual(self.poll(server, node).status_code, 200)
+
+    def test_shutdown_is_not_delayed_by_a_waiting_poll(self):
+        server = self.start(["--role", "coordinator"])
+        node = self.enroll_ok(server, self.create_token(server)["token"], "node-b")
+        outcome = {}
+
+        def long_poll():
+            try:
+                outcome["status"] = self.poll(
+                    server, node, {"wait_seconds": 20}, timeout=60
+                ).status_code
+            except requests.RequestException as e:
+                outcome["error"] = str(e)
+
+        poller = threading.Thread(target=long_poll)
+        poller.start()
+        time.sleep(1)
+        started = time.time()
+        self.assertEqual(server.stop(), 0, server.log_text())
+        poller.join(timeout=30)
+        self.assertFalse(poller.is_alive())
+        self.assertLess(time.time() - started, 15)
 
     def test_coordinator_shuts_down_cleanly(self):
         server = self.start(["--role", "coordinator"])

@@ -82,6 +82,10 @@ namespace job_routes {
 extern const RouteArg kId;
 } // namespace job_routes
 
+namespace cluster_routes {
+extern const RouteArg kJoinToken;
+} // namespace cluster_routes
+
 namespace inference {
 extern const RouteArg kSteps;
 extern const RouteArg kSeed;

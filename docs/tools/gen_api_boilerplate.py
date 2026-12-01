@@ -455,6 +455,13 @@ DISTINCT_ARGUMENTS = {
     frozenset(members): reason
     for reason, members in [
         (
+            "A cluster node id from enrollment; the jobs routes' id names a job",
+            [
+                "routes/cluster/poll.cpp:kId",
+                "routes/shared_args.cpp:job_routes::kId",
+            ],
+        ),
+        (
             "Anthropic's message format, converted to OpenAI's",
             [
                 "routes/anthropic/messages.cpp:kMessages",

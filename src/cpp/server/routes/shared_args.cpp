@@ -138,6 +138,11 @@ const RouteArg kId{"id", ArgIn::Path, {{"type", "string"}}, true, Support::Avail
                    "Job id, from [`POST /v1/jobs`](#post-v1jobs)."};
 } // namespace job_routes
 
+namespace cluster_routes {
+const RouteArg kJoinToken{"token", ArgIn::JsonBody, {{"type", "string"}}, true, Support::Available,
+                          "A join token from `POST /internal/cluster/tokens`."};
+} // namespace cluster_routes
+
 namespace inference {
 const RouteArg kSteps{"steps", ArgIn::JsonBody, {{"type", "integer"}}, false, Support::Available,
                       "Number of inference steps; lower is faster, higher can improve quality. Defaults to "
