@@ -98,8 +98,34 @@ static void test_join_tokens() {
 
     clock.advance(601s);
     check(reg.enroll(t1, "node-d", "1.2.3", "10.0.0.4").error == EnrollError::InvalidToken,
-          "expired token is refused");
-    check(throws_invalid_argument([&] { reg.create_join_token(0s); }), "non-positive TTL throws");
+          "token with a TTL is refused after it expires");
+    check(throws_invalid_argument([&] { reg.create_join_token(-1s); }), "negative TTL throws");
+}
+
+static void test_join_tokens_without_ttl() {
+    FakeClock clock;
+    NodeRegistry reg(make_options(clock));
+    const std::string forever = reg.create_join_token();
+    const std::string zero = reg.create_join_token(0s);
+
+    clock.advance(std::chrono::hours(24 * 365));
+    reg.expire();
+    check(reg.enroll(forever, "node-b", "1.2.3", "10.0.0.2").error == EnrollError::None,
+          "token without a TTL still works a year later");
+    check(reg.enroll(zero, "node-c", "1.2.3", "10.0.0.3").error == EnrollError::None,
+          "a TTL of 0 also means no expiry");
+
+    EnrollResult d = reg.enroll(forever, "node-d", "1.2.3", "10.0.0.4");
+    check(reg.revoke_join_token(forever), "revoking a known token succeeds");
+    check(reg.enroll(forever, "node-e", "1.2.3", "10.0.0.5").error == EnrollError::InvalidToken,
+          "a revoked token is refused");
+    check(reg.authenticate(d.node_id, d.node_token) &&
+              reg.heartbeat(d.node_id, json::object(), {}),
+          "nodes enrolled with a revoked token keep working");
+    check(!reg.revoke_join_token(forever), "revoking twice returns false");
+    check(!reg.revoke_join_token("not-a-token"), "revoking an unknown token returns false");
+    check(reg.enroll(zero, "node-e", "1.2.3", "10.0.0.5").error == EnrollError::None,
+          "revoking one token leaves the others valid");
 }
 
 static void test_enroll_checks() {
@@ -277,6 +303,7 @@ static void test_shutdown() {
 int main() {
     test_local_node();
     test_join_tokens();
+    test_join_tokens_without_ttl();
     test_enroll_checks();
     test_authenticate_and_heartbeat();
     test_enqueue_rules();

@@ -79,13 +79,25 @@ NodeRegistry::Clock::time_point NodeRegistry::now() const {
 }
 
 std::string NodeRegistry::create_join_token(std::chrono::seconds ttl) {
-    if (ttl.count() <= 0) {
-        throw std::invalid_argument("join token TTL must be positive");
+    if (ttl.count() < 0) {
+        throw std::invalid_argument("join token TTL must not be negative");
     }
     std::lock_guard<std::mutex> lock(mutex_);
     std::string token = random_hex(kTokenBytes);
-    join_tokens_[token] = now() + ttl;
+    join_tokens_[token] = ttl.count() == 0 ? std::nullopt
+                                           : std::optional<Clock::time_point>(now() + ttl);
     return token;
+}
+
+bool NodeRegistry::revoke_join_token(const std::string& join_token) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto it = join_tokens_.begin(); it != join_tokens_.end(); ++it) {
+        if (constant_time_equals(it->first, join_token)) {
+            join_tokens_.erase(it);
+            return true;
+        }
+    }
+    return false;
 }
 
 EnrollResult NodeRegistry::enroll(const std::string& join_token, const std::string& name,
@@ -99,13 +111,13 @@ EnrollResult NodeRegistry::enroll(const std::string& join_token, const std::stri
     // which one matches.
     bool token_ok = false;
     for (const auto& [token, expires] : join_tokens_) {
-        if (constant_time_equals(token, join_token) && current < expires) {
+        if (constant_time_equals(token, join_token) && (!expires || current < *expires)) {
             token_ok = true;
         }
     }
     if (!token_ok) {
         result.error = EnrollError::InvalidToken;
-        result.message = "join token is invalid or expired";
+        result.message = "join token is invalid, revoked or expired";
         return result;
     }
     if (lemonade_version != options_.lemonade_version) {
@@ -278,7 +290,7 @@ void NodeRegistry::expire() {
         }
     }
     for (auto it = join_tokens_.begin(); it != join_tokens_.end();) {
-        it = (current >= it->second) ? join_tokens_.erase(it) : std::next(it);
+        it = (it->second && current >= *it->second) ? join_tokens_.erase(it) : std::next(it);
     }
     for (auto it = pending_.begin(); it != pending_.end();) {
         const bool unclaimed = it->second.result && current - it->second.updated > options_.lease;

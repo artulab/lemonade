@@ -77,8 +77,14 @@ public:
     NodeRegistry(const NodeRegistry&) = delete;
     NodeRegistry& operator=(const NodeRegistry&) = delete;
 
-    // Join tokens may be used by any number of nodes until they expire.
-    std::string create_join_token(std::chrono::seconds ttl);
+    // Join tokens may be used by any number of nodes. A TTL of 0 means the
+    // token never expires; it stays valid until revoked. Throws
+    // std::invalid_argument for a negative TTL.
+    std::string create_join_token(std::chrono::seconds ttl = std::chrono::seconds{0});
+
+    // Stops new enrollments with the token. Nodes that already enrolled keep
+    // working. Returns false for an unknown token.
+    bool revoke_join_token(const std::string& join_token);
 
     // A name held by an online node is refused; a name held by an offline
     // node is taken over, which drops the old entry and its queued operations.
@@ -109,7 +115,7 @@ public:
     std::vector<NodeInfo> list() const;
 
     // Marks nodes silent for longer than the lease offline, and drops
-    // expired tokens and results nobody waited for.
+    // expired TTL tokens and results nobody waited for.
     void expire();
 
     // Wakes every waiting call; later waits return immediately.
@@ -138,7 +144,7 @@ private:
     NodeRegistryOptions options_;
     mutable std::mutex mutex_;
     std::condition_variable changed_;
-    std::map<std::string, Clock::time_point> join_tokens_;
+    std::map<std::string, std::optional<Clock::time_point>> join_tokens_;  // Token -> expiry, if any
     std::map<std::string, Node> nodes_;
     std::map<std::string, PendingResult> pending_;  // Keyed by operation id
     unsigned long long next_operation_ = 1;
