@@ -9,11 +9,16 @@ namespace cluster {
 
 enum class ClusterRole { Standalone, Coordinator, Worker };
 
+constexpr int kDefaultPollSeconds = 20;
+constexpr int kDefaultLeaseSeconds = 60;
+
 struct ClusterSettings {
     ClusterRole role = ClusterRole::Standalone;
     std::string node_name;       // Empty = derive from the hostname
     std::string controller_url;  // Worker only: coordinator base URL
     std::string join_token;      // Worker only
+    int poll_seconds = 0;        // Coordinator only; 0 = default. Hidden, for tests
+    int lease_seconds = 0;       // Coordinator only; 0 = default. Hidden, for tests
 };
 
 inline const char* to_string(ClusterRole role) {
@@ -62,6 +67,20 @@ inline std::string validate_cluster_settings(const ClusterSettings& s) {
                 problems.push_back("--role worker requires --join-token or LEMONADE_CLUSTER_JOIN_TOKEN");
             }
             break;
+        }
+    }
+    if (s.poll_seconds != 0 || s.lease_seconds != 0) {
+        if (s.role != ClusterRole::Coordinator) {
+            problems.push_back("--cluster-poll-seconds and --cluster-lease-seconds require --role coordinator");
+        } else if (s.poll_seconds < 0 || s.lease_seconds < 0) {
+            problems.push_back("--cluster-poll-seconds and --cluster-lease-seconds must not be negative");
+        } else {
+            const int poll = s.poll_seconds > 0 ? s.poll_seconds : kDefaultPollSeconds;
+            const int lease = s.lease_seconds > 0 ? s.lease_seconds : kDefaultLeaseSeconds;
+            if (lease <= poll) {
+                problems.push_back("the cluster lease (" + std::to_string(lease) +
+                                   " s) must be longer than the poll wait (" + std::to_string(poll) + " s)");
+            }
         }
     }
     if (s.role != ClusterRole::Standalone && !s.node_name.empty() && !is_valid_node_name(s.node_name)) {

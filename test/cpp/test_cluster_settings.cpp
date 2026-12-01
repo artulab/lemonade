@@ -138,6 +138,16 @@ static void test_parser() {
     check(!parse({"--role", "leader"}).ok, "unknown role fails");
     check(!parse({"--role", "1"}).ok, "numeric role fails");
     check(!parse({"--role", "coordinator", "--name", "a,b"}).ok, "invalid --name fails at parse time");
+
+    r = parse({"--role", "coordinator", "--cluster-poll-seconds", "1", "--cluster-lease-seconds", "4"});
+    check(r.ok && r.config.cluster.poll_seconds == 1 && r.config.cluster.lease_seconds == 4,
+          "hidden poll and lease flags parse for a coordinator");
+    check(!parse({"--cluster-lease-seconds", "4"}).ok, "lease flag without a coordinator role fails");
+    check(!parse({"--role", "coordinator", "--cluster-lease-seconds", "4"}).ok,
+          "a lease shorter than the default poll wait fails");
+    check(!parse({"--role", "coordinator", "--cluster-poll-seconds", "5", "--cluster-lease-seconds", "5"}).ok,
+          "a lease equal to the poll wait fails");
+    check(!parse({"--role", "coordinator", "--cluster-poll-seconds", "-1"}).ok, "a negative poll wait fails");
     check(!parse({"--role", "worker"}).ok, "worker without controller or token fails");
     check(!parse({"--role", "coordinator", "--controller", "http://x:1"}).ok,
           "coordinator with --controller fails");

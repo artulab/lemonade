@@ -66,6 +66,15 @@ CLIParser::CLIParser()
         ->type_name("URL")
         ->group(cluster_group);
 
+    // Hidden: lets tests see a node go offline in seconds instead of a minute.
+    app_.add_option("--cluster-poll-seconds", config_.cluster.poll_seconds, "Longest wait of a worker poll")
+        ->type_name("SECONDS")
+        ->group("");
+    app_.add_option("--cluster-lease-seconds", config_.cluster.lease_seconds,
+                    "Silence after which a worker is offline")
+        ->type_name("SECONDS")
+        ->group("");
+
     app_.add_option("--join-token", config_.cluster.join_token,
                     "Token for enrolling with the coordinator (worker only; prefer LEMONADE_CLUSTER_JOIN_TOKEN)")
         ->type_name("TOKEN")

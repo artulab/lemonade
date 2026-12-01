@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 #include <nlohmann/json.hpp>
+#include "lemon/cluster/cluster_settings.h"
 
 namespace lemon {
 
@@ -58,8 +59,8 @@ struct NodeRegistryOptions {
     std::string local_name;
     std::string local_address;
     std::string lemonade_version;  // Enrolling nodes must report exactly this
-    std::chrono::seconds poll_wait{20};
-    std::chrono::seconds lease{60};
+    std::chrono::seconds poll_wait{kDefaultPollSeconds};
+    std::chrono::seconds lease{kDefaultLeaseSeconds};
     size_t max_operations_per_node = 64;
     std::function<std::chrono::steady_clock::time_point()> clock;  // Defaults to steady_clock::now
 };

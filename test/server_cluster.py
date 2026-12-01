@@ -93,9 +93,9 @@ def lemond_version():
 class LemondProcess:
     """One lemond on a free port with its own temporary cache and config dirs."""
 
-    def __init__(self, args=None, env=None, broadcast=False, label="lemond"):
+    def __init__(self, args=None, env=None, broadcast=False, label="lemond", port=None):
         self.label = label
-        self.port = free_port()
+        self.port = port or free_port()
         self.admin_key = (env or {}).get("LEMONADE_ADMIN_API_KEY")
         self.root = tempfile.mkdtemp(prefix=f"lemonade-cluster-{label}-")
         cache_dir = os.path.join(self.root, "cache")
@@ -215,10 +215,53 @@ class ClusterTests(unittest.TestCase):
             or self._problem_count() > self._problems_before
         )
 
-    def start(self, args=None, env=None, broadcast=False, label="lemond"):
-        server = LemondProcess(args, env=env, broadcast=broadcast, label=label)
+    def start(self, args=None, env=None, broadcast=False, label="lemond", port=None):
+        server = LemondProcess(
+            args, env=env, broadcast=broadcast, label=label, port=port
+        )
         self.servers.append(server)
         return server
+
+    def start_coordinator(self, port=None, fast=True):
+        args = ["--role", "coordinator", "--name", "node-a"]
+        if fast:
+            args += ["--cluster-poll-seconds", "1", "--cluster-lease-seconds", "3"]
+        return self.start(args, label="coordinator", port=port)
+
+    def start_worker(self, coordinator, token, name="node-b"):
+        return self.start(
+            [
+                "--role",
+                "worker",
+                "--controller",
+                coordinator.url(""),
+                "--name",
+                name,
+            ],
+            env={"LEMONADE_CLUSTER_JOIN_TOKEN": token},
+            label=name,
+        )
+
+    def wait_for(self, condition, timeout=15, message="condition"):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            value = condition()
+            if value:
+                return value
+            time.sleep(0.2)
+        self.fail(f"timed out after {timeout}s waiting for {message}")
+
+    def wait_for_log(self, server, text, timeout=15):
+        self.wait_for(
+            lambda: text in server.log_text(), timeout, f"{text!r} in {server.label}"
+        )
+
+    def wait_for_state(self, coordinator, name, state, timeout=15):
+        def node_in_state():
+            node = self.node_named(coordinator, name)
+            return node if node and node["state"] == state else None
+
+        return self.wait_for(node_in_state, timeout, f"{name} {state}")
 
     def route_ids(self, server, key=None):
         r = server.get("/internal/routes", key=key)
@@ -498,6 +541,84 @@ class ClusterTests(unittest.TestCase):
         poller.join(timeout=30)
         self.assertFalse(poller.is_alive())
         self.assertLess(time.time() - started, 15)
+
+    def test_worker_joins_its_coordinator(self):
+        coordinator = self.start_coordinator()
+        token = self.create_token(coordinator)["token"]
+        worker = self.start_worker(coordinator, token)
+        node = self.wait_for_state(coordinator, "node-b", "online")
+        self.assertEqual(node["address"], HOST)
+        self.assertEqual(node["lemonade_version"], lemond_version())
+        self.assertEqual(node["status"], {"processes": []})
+        log = worker.log_text()
+        self.assertIn("Enrolled with the coordinator", log)
+        self.assertIn("plain HTTP", log)
+        self.assertNotIn(token, log)
+
+    def test_stopped_worker_goes_offline_and_a_restart_rejoins(self):
+        coordinator = self.start_coordinator()
+        token = self.create_token(coordinator)["token"]
+        worker = self.start_worker(coordinator, token)
+        first = self.wait_for_state(coordinator, "node-b", "online")
+        worker.stop()
+        self.wait_for_state(coordinator, "node-b", "offline")
+
+        restarted = self.start_worker(coordinator, token)
+        second = self.wait_for_state(coordinator, "node-b", "online")
+        self.assertNotEqual(second["id"], first["id"])
+        self.assertIn("Enrolled with the coordinator", restarted.log_text())
+
+    def test_restarted_worker_waits_for_its_old_entry(self):
+        coordinator = self.start_coordinator()
+        token = self.create_token(coordinator)["token"]
+        worker = self.start_worker(coordinator, token)
+        first = self.wait_for_state(coordinator, "node-b", "online")
+        worker.proc.kill()
+        worker.proc.wait(timeout=10)
+
+        restarted = self.start_worker(coordinator, token)
+        self.wait_for_log(restarted, "is still held by an online node")
+        second = self.wait_for(
+            lambda: (lambda n: n if n and n["id"] != first["id"] else None)(
+                self.node_named(coordinator, "node-b")
+            ),
+            message="the restarted worker to take over node-b",
+        )
+        self.assertEqual(second["state"], "online")
+
+    def test_worker_with_a_revoked_token_never_joins(self):
+        coordinator = self.start_coordinator()
+        token = self.create_token(coordinator)["token"]
+        r = coordinator.post("/internal/cluster/tokens/revoke", {"token": token})
+        self.assertEqual(r.status_code, 204, r.text)
+        worker = self.start_worker(coordinator, token)
+        self.wait_for_log(worker, "rejected the join token")
+        time.sleep(1)
+        self.assertIsNone(self.node_named(coordinator, "node-b"))
+        self.assertIsNone(worker.proc.poll(), "the worker keeps running")
+        self.assertNotIn(token, worker.log_text())
+
+    def test_worker_notices_a_coordinator_restart(self):
+        coordinator = self.start_coordinator()
+        port = coordinator.port
+        token = self.create_token(coordinator)["token"]
+        worker = self.start_worker(coordinator, token)
+        self.wait_for_state(coordinator, "node-b", "online")
+        coordinator.stop()
+
+        self.start_coordinator(port=port)
+        self.wait_for_log(worker, "no longer knows this node")
+        self.wait_for_log(worker, "rejected the join token")
+
+    def test_worker_stops_quickly_during_a_long_poll(self):
+        coordinator = self.start_coordinator(fast=False)
+        token = self.create_token(coordinator)["token"]
+        worker = self.start_worker(coordinator, token)
+        self.wait_for_state(coordinator, "node-b", "online")
+        time.sleep(2)  # the worker is now inside a 20 s poll
+        started = time.time()
+        self.assertEqual(worker.stop(), 0, worker.log_text())
+        self.assertLess(time.time() - started, 10)
 
     def test_coordinator_shuts_down_cleanly(self):
         server = self.start(["--role", "coordinator"])

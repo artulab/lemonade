@@ -7,6 +7,7 @@
 #include "lemon/backend_manager.h"
 #include "lemon/cloud_provider_registry.h"
 #include "lemon/cluster/node_registry.h"
+#include "lemon/cluster/worker_agent.h"
 #include "lemon/jobs/job_manager.h"
 #include "lemon/model_manager.h"
 #include "lemon/router.h"
@@ -143,21 +144,41 @@ Server::Server(std::shared_ptr<RuntimeConfig> config,
         cache_dir, config_dir, lemon::jobs::build_op_registry(JobOps::build(ctx_)));
     ctx_.job_manager = job_manager_.get();
 
+    const std::string node_name = cluster_settings.node_name.empty()
+        ? local_hostname() : cluster_settings.node_name;
+    if (cluster_settings.role != cluster::ClusterRole::Standalone &&
+        !cluster::is_valid_node_name(node_name)) {
+        throw std::runtime_error("The hostname '" + node_name +
+                                 "' is not a valid cluster node name; pass --name with " +
+                                 cluster::kNodeNameRule);
+    }
+
     if (cluster_settings.role == cluster::ClusterRole::Coordinator) {
-        const std::string local_name = cluster_settings.node_name.empty()
-            ? local_hostname() : cluster_settings.node_name;
-        if (!cluster::is_valid_node_name(local_name)) {
-            throw std::runtime_error("The hostname '" + local_name +
-                                     "' is not a valid cluster node name; pass --name with " +
-                                     cluster::kNodeNameRule);
-        }
         cluster::NodeRegistryOptions options;
-        options.local_name = local_name;
+        options.local_name = node_name;
         options.local_address = config_->host();
         options.lemonade_version = LEMON_VERSION_STRING;
+        if (cluster_settings.poll_seconds > 0) {
+            options.poll_wait = std::chrono::seconds(cluster_settings.poll_seconds);
+        }
+        if (cluster_settings.lease_seconds > 0) {
+            options.lease = std::chrono::seconds(cluster_settings.lease_seconds);
+        }
         node_registry_ = std::make_unique<cluster::NodeRegistry>(std::move(options));
         ctx_.node_registry = node_registry_.get();
-        LOG(INFO, "Server") << "Cluster coordinator: local node '" << local_name << "'" << std::endl;
+        LOG(INFO, "Server") << "Cluster coordinator: local node '" << node_name << "'" << std::endl;
+    }
+
+    if (cluster_settings.role == cluster::ClusterRole::Worker) {
+        cluster::WorkerAgentOptions options;
+        options.controller_url = cluster_settings.controller_url;
+        options.join_token = cluster_settings.join_token;
+        options.node_name = node_name;
+        options.lemonade_version = LEMON_VERSION_STRING;
+        worker_agent_ = std::make_unique<cluster::WorkerAgent>(std::move(options));
+        worker_agent_->start();
+        LOG(INFO, "Server") << "Cluster worker '" << node_name << "' joining "
+                            << cluster_settings.controller_url << std::endl;
     }
 
     LOG(DEBUG, "Server") << "Debug logging enabled - subprocess output will be visible" << std::endl;
@@ -270,6 +291,9 @@ void Server::run() {
 
 void Server::stop() {
     std::lock_guard<std::mutex> lock(stop_mutex_);
+    if (worker_agent_) {
+        worker_agent_->stop();
+    }
     // Release waiting cluster polls first; the listener waits for its handlers.
     if (node_registry_) {
         node_registry_->shutdown();

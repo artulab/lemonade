@@ -26,6 +26,10 @@ namespace lemon {
 class RequestMiddleware;
 class WebUi;
 
+namespace cluster {
+class WorkerAgent;
+}
+
 class Server {
 public:
     Server(std::shared_ptr<RuntimeConfig> config,
@@ -80,6 +84,7 @@ private:
     std::unique_ptr<DownloadManager> downloads_;
     std::unique_ptr<jobs::JobManager> job_manager_;
     std::unique_ptr<cluster::NodeRegistry> node_registry_;
+    std::unique_ptr<cluster::WorkerAgent> worker_agent_;
     ServerContext ctx_;
     std::unique_ptr<ConfigEffects> config_effects_;
     std::unique_ptr<RouteRegistry> registry_;
