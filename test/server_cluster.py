@@ -1,0 +1,341 @@
+"""
+Cluster mode tests. Each test starts its own lemond processes, in the
+standalone, coordinator or worker role, on free ports with temporary cache and
+config directories, so no server needs to be running and nothing touches the
+user's Lemonade setup.
+
+Usage:
+    python test/server_cluster.py [--lemond-binary PATH]
+"""
+
+import argparse
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+import requests
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+HOST = "127.0.0.1"
+NODE_NAME_RULE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+STARTUP_TIMEOUT = 60
+EXIT_TIMEOUT = 30
+_LEMOND_BINARY = None
+
+# Stripped from every lemond's environment unless a test passes it explicitly,
+# so a key exported in the developer's shell cannot change the results.
+ISOLATED_ENV_VARS = (
+    "LEMONADE_API_KEY",
+    "LEMONADE_ADMIN_API_KEY",
+    "LEMONADE_CLUSTER_JOIN_TOKEN",
+)
+
+
+def resolve_binary(path):
+    # lemond runs with its temporary dir as the working directory, so a relative
+    # path must be made absolute first; a bare name is looked up on PATH.
+    if os.path.dirname(path):
+        return os.path.abspath(path)
+    return shutil.which(path) or path
+
+
+def find_lemond_binary():
+    if _LEMOND_BINARY:
+        return resolve_binary(_LEMOND_BINARY)
+    env = os.environ.get("LEMOND_BINARY")
+    if env:
+        return resolve_binary(env)
+    for candidate in (
+        "build/lemond",
+        "build-debug/lemond",
+        "build-release/lemond",
+        "build/Release/lemond.exe",
+        "build/lemond.exe",
+    ):
+        path = os.path.join(REPO_ROOT, candidate)
+        if os.path.isfile(path):
+            return path
+    raise FileNotFoundError(
+        "could not locate the lemond binary; build it or pass --lemond-binary"
+    )
+
+
+def free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind((HOST, 0))
+        return s.getsockname()[1]
+
+
+def isolated_env(extra=None):
+    env = {k: v for k, v in os.environ.items() if k not in ISOLATED_ENV_VARS}
+    env.update(extra or {})
+    return env
+
+
+def lemond_version():
+    out = subprocess.run(
+        [find_lemond_binary(), "--version"],
+        capture_output=True,
+        text=True,
+        timeout=EXIT_TIMEOUT,
+        check=True,
+    ).stdout
+    return out.strip().split()[-1]
+
+
+class LemondProcess:
+    """One lemond on a free port with its own temporary cache and config dirs."""
+
+    def __init__(self, args=None, env=None, broadcast=False, label="lemond"):
+        self.label = label
+        self.port = free_port()
+        self.admin_key = (env or {}).get("LEMONADE_ADMIN_API_KEY")
+        self.root = tempfile.mkdtemp(prefix=f"lemonade-cluster-{label}-")
+        cache_dir = os.path.join(self.root, "cache")
+        config_dir = os.path.join(self.root, "config")
+        os.makedirs(cache_dir)
+        os.makedirs(config_dir)
+        self.log_path = os.path.join(self.root, "lemond.log")
+        command = [find_lemond_binary(), cache_dir, config_dir]
+        command += ["--port", str(self.port), "--host", HOST]
+        if not broadcast:
+            command.append("--no-broadcast")
+        command += list(args or [])
+        self._log = open(self.log_path, "wb")
+        # Backends that inherit lemond's working directory write relative paths there.
+        self.proc = subprocess.Popen(
+            command,
+            cwd=self.root,
+            env=isolated_env(env),
+            stdout=self._log,
+            stderr=subprocess.STDOUT,
+        )
+        self._wait_until_live()
+
+    def url(self, path):
+        return f"http://{HOST}:{self.port}{path}"
+
+    def headers(self, key=None):
+        return {"Authorization": f"Bearer {key}"} if key else {}
+
+    def get(self, path, key=None, timeout=10):
+        return requests.get(self.url(path), headers=self.headers(key), timeout=timeout)
+
+    def log_text(self):
+        if not self._log.closed:
+            self._log.flush()
+        with open(self.log_path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read()
+
+    def _wait_until_live(self):
+        deadline = time.time() + STARTUP_TIMEOUT
+        while time.time() < deadline:
+            if self.proc.poll() is not None:
+                raise RuntimeError(
+                    f"{self.label} exited with {self.proc.returncode} during "
+                    f"startup:\n{self.log_text()}"
+                )
+            try:
+                if self.get("/live", timeout=2).status_code == 200:
+                    return
+            except requests.RequestException:
+                pass
+            time.sleep(0.1)
+        self.stop()
+        raise RuntimeError(
+            f"{self.label} did not become live in time:\n{self.log_text()}"
+        )
+
+    def stop(self):
+        """Stops lemond through /internal/shutdown and returns its exit code."""
+        if self.proc.poll() is None:
+            try:
+                requests.post(
+                    self.url("/internal/shutdown"),
+                    headers=self.headers(self.admin_key),
+                    timeout=5,
+                )
+            except requests.RequestException:
+                pass
+            try:
+                self.proc.wait(timeout=EXIT_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                self.proc.terminate()
+                try:
+                    self.proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+                    self.proc.wait(timeout=10)
+        self._log.close()
+        return self.proc.returncode
+
+    def cleanup(self):
+        self.stop()
+        shutil.rmtree(self.root, ignore_errors=True)
+
+
+class ClusterTests(unittest.TestCase):
+    def setUp(self):
+        self.servers = []
+        self._problems_before = self._problem_count()
+
+    def tearDown(self):
+        failed = self._failed()
+        for server in self.servers:
+            if failed:
+                print(f"\n--- {server.label} log ---\n{server.log_text()}")
+            server.cleanup()
+
+    def _problem_count(self):
+        result = getattr(getattr(self, "_outcome", None), "result", None)
+        return len(result.errors) + len(result.failures) if result else 0
+
+    def _failed(self):
+        # Python 3.10 keeps the test's errors on the outcome until after tearDown;
+        # 3.11+ has already added them to the result.
+        outcome = getattr(self, "_outcome", None)
+        if outcome is None:
+            return False
+        if any(exc for _, exc in getattr(outcome, "errors", [])):
+            return True
+        return (
+            not getattr(outcome, "success", True)
+            or self._problem_count() > self._problems_before
+        )
+
+    def start(self, args=None, env=None, broadcast=False, label="lemond"):
+        server = LemondProcess(args, env=env, broadcast=broadcast, label=label)
+        self.servers.append(server)
+        return server
+
+    def route_ids(self, server, key=None):
+        r = server.get("/internal/routes", key=key)
+        self.assertEqual(r.status_code, 200, r.text)
+        return {route["id"]: route for route in r.json()}
+
+    def test_coordinator_lists_its_local_node(self):
+        server = self.start(["--role", "coordinator", "--name", "node-a"])
+        r = server.get("/internal/cluster/nodes")
+        self.assertEqual(r.status_code, 200, r.text)
+        nodes = r.json()["nodes"]
+        self.assertEqual(len(nodes), 1, nodes)
+        node = nodes[0]
+        self.assertEqual(node["id"], "local")
+        self.assertEqual(node["name"], "node-a")
+        self.assertEqual(node["address"], HOST)
+        self.assertEqual(node["state"], "online")
+        self.assertTrue(node["local"])
+        self.assertEqual(node["lemonade_version"], lemond_version())
+        self.assertEqual(node["seconds_since_heartbeat"], 0)
+        self.assertEqual(node["status"], {})
+        self.assertIn("Cluster role: coordinator", server.log_text())
+
+    def test_coordinator_names_itself_after_the_hostname(self):
+        hostname = socket.gethostname()
+        if not NODE_NAME_RULE.match(hostname):
+            self.skipTest(f"hostname {hostname!r} is not a valid node name")
+        server = self.start(["--role", "coordinator"])
+        nodes = server.get("/internal/cluster/nodes").json()["nodes"]
+        self.assertEqual(nodes[0]["name"], hostname)
+
+    def test_standalone_serves_no_cluster_routes(self):
+        server = self.start()
+        self.assertEqual(server.get("/internal/cluster/nodes").status_code, 404)
+        cluster_ids = [i for i in self.route_ids(server) if i.startswith("cluster.")]
+        self.assertEqual(cluster_ids, [])
+        self.assertNotIn("Cluster role", server.log_text())
+
+    def test_coordinator_adds_only_the_cluster_routes(self):
+        standalone = self.start(label="standalone")
+        coordinator = self.start(["--role", "coordinator"], label="coordinator")
+        standalone_routes = self.route_ids(standalone)
+        coordinator_routes = self.route_ids(coordinator)
+        added = set(coordinator_routes) - set(standalone_routes)
+        removed = set(standalone_routes) - set(coordinator_routes)
+        self.assertEqual(added, {"cluster.nodes"})
+        self.assertEqual(removed, set())
+        self.assertTrue(coordinator_routes["cluster.nodes"]["experimental"])
+        for route_id, route in standalone_routes.items():
+            self.assertEqual(coordinator_routes[route_id], route, route_id)
+
+    def test_admin_key_guards_the_cluster_routes(self):
+        key = "cluster-test-admin-key"
+        server = self.start(
+            ["--role", "coordinator"], env={"LEMONADE_ADMIN_API_KEY": key}
+        )
+        self.assertEqual(server.get("/internal/cluster/nodes").status_code, 401)
+        self.assertEqual(
+            server.get("/internal/cluster/nodes", key="wrong-key").status_code, 401
+        )
+        self.assertEqual(
+            server.get("/internal/cluster/nodes", key=key).status_code, 200
+        )
+
+    def test_worker_serves_no_cluster_routes_and_does_not_broadcast(self):
+        # The worker does not contact its coordinator yet, so the URL is never used.
+        worker = self.start(
+            ["--role", "worker", "--controller", "http://127.0.0.1:9"],
+            env={"LEMONADE_CLUSTER_JOIN_TOKEN": "unused-token"},
+            broadcast=True,
+            label="worker",
+        )
+        self.assertEqual(worker.get("/internal/cluster/nodes").status_code, 404)
+        log = worker.log_text()
+        self.assertIn("Cluster role: worker", log)
+        self.assertNotIn("Broadcasting on", log)
+
+    def test_invalid_cluster_flags_exit_with_an_error(self):
+        cases = [
+            (["--role", "leader"], "leader not in"),
+            (["--role", "worker"], "--role worker requires --controller"),
+            (
+                ["--role", "worker", "--controller", "10.0.0.1:13305"],
+                "--controller must start with http:// or https://",
+            ),
+            (
+                ["--role", "coordinator", "--controller", "http://10.0.0.1:1"],
+                "--controller is only valid with --role worker",
+            ),
+            (["--role", "coordinator", "--name", "a,b"], "--name must be"),
+            (["--name", "node-a"], "--name requires --role coordinator or worker"),
+        ]
+        for args, message in cases:
+            with self.subTest(args=args):
+                result = subprocess.run(
+                    [find_lemond_binary()] + args,
+                    capture_output=True,
+                    text=True,
+                    timeout=EXIT_TIMEOUT,
+                    env=isolated_env(),
+                    check=False,
+                )
+                output = result.stdout + result.stderr
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertIn(message, output)
+
+    def test_coordinator_shuts_down_cleanly(self):
+        server = self.start(["--role", "coordinator"])
+        started = time.time()
+        self.assertEqual(server.stop(), 0, server.log_text())
+        self.assertLess(time.time() - started, EXIT_TIMEOUT)
+
+
+def parse_args():
+    global _LEMOND_BINARY
+    parser = argparse.ArgumentParser(description="Cluster mode tests")
+    parser.add_argument("--lemond-binary", type=str, default=None)
+    args, unknown = parser.parse_known_args()
+    _LEMOND_BINARY = args.lemond_binary
+    return unknown
+
+
+if __name__ == "__main__":
+    remaining = parse_args()
+    sys.argv = [sys.argv[0]] + remaining
+    unittest.main(verbosity=2)

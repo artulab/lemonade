@@ -1900,6 +1900,8 @@ jobs:
     env:
       LEMONADE_VERSION: ${{ needs.build-lemonade-embeddable-windows.outputs.version }}
     steps:
+      - uses: actions/checkout@v5
+
       - name: Download embeddable archive
         uses: actions/download-artifact@v4
         with:
@@ -1991,6 +1993,21 @@ jobs:
           Stop-Process $proc -Force -ErrorAction SilentlyContinue
           Pop-Location
           Write-Host "Embeddable Windows smoke test PASSED!" -ForegroundColor Green
+
+      # The MSI ships LemonadeServer.exe instead of lemond.exe, so this is the
+      # Windows job that has a lemond to start.
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Test cluster
+        shell: PowerShell
+        run: |
+          $ErrorActionPreference = "Stop"
+          python -m pip install requests
+          python test/server_cluster.py --lemond-binary "lemonade-embeddable-$($env:LEMONADE_VERSION)-windows-x64\lemond.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Cleanup processes (Windows)
         if: always()
@@ -2250,6 +2267,12 @@ jobs:
         run: |
           .venv/bin/python -m test.utils.reset_server_state --best-effort --label "ubuntu jobs"
           .venv/bin/python test/server_jobs.py --lemond-binary lemond
+
+      - name: Test cluster
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        shell: bash
+        run: |
+          .venv/bin/python test/server_cluster.py --lemond-binary lemond
 
       - name: Test eviction
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
@@ -2624,6 +2647,12 @@ jobs:
           $VENV_PYTHON test/test_tray_https.py
           $VENV_PYTHON test/test_tray_supervisor_watchdog.py --lemond-binary "$LEMOND_BINARY"
           $VENV_PYTHON test/server_jobs.py --lemond-binary "$LEMOND_BINARY"
+
+      - name: Test cluster
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        shell: bash
+        run: |
+          $VENV_PYTHON test/server_cluster.py --lemond-binary "$LEMOND_BINARY"
 
       - name: Test router
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}

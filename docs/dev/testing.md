@@ -64,6 +64,7 @@ Use the smallest model that exercises the code path. Suites that run on GitHub-h
 | Changes image generation | `test/server_sd.py` — a new device is a flag on this suite, not a new file |
 | Changes the router or routing policies | `test/cpp/test_routing_*.cpp` and `test/server_router.py`; keep `test/test_schema_lock.py` and `test/test_routing_fixtures.py` green |
 | Changes the jobs engine | `test/cpp/test_job_*.cpp` and `test/server_jobs.py` |
+| Changes cluster mode (`--role`, `/internal/cluster/*`, worker processes) | `test/cpp/test_cluster_settings.cpp`, `test/cpp/test_node_registry.cpp`, `test/cpp/test_rpc_server_process.cpp`, and `test/server_cluster.py`, which the Linux, macOS and Windows CI jobs run |
 | Changes WebSocket / Realtime behavior | `test/test_websocket_idle.py`, `test/server_websocket_auth.py` |
 | Changes streaming error handling | `test/server_streaming_errors.py` |
 | Changes model downloads or registry search | `test/server_downloads.py` |
@@ -80,7 +81,7 @@ Use the smallest model that exercises the code path. Suites that run on GitHub-h
 
 ## Running Tests Locally
 
-Most Python suites expect a server already running on port `13305` (override with `LEMONADE_TEST_PORT`); they do not start one. That includes `test/server_cli2.py`, which fails fast in `setUpClass` when no server is reachable. Exceptions like `test/server_jobs.py` launch their own `lemond` from the build directory.
+Most Python suites expect a server already running on port `13305` (override with `LEMONADE_TEST_PORT`); they do not start one. That includes `test/server_cli2.py`, which fails fast in `setUpClass` when no server is reachable. Exceptions like `test/server_jobs.py` and `test/server_cluster.py` launch their own `lemond` from the build directory.
 
 ```bash
 pip install -r test/requirements.txt
@@ -126,7 +127,7 @@ python test/test_schema_lock.py
 
 ## Writing a Good Test
 
-- Server integration suites (`test/server_endpoints.py`, `test/server_llm.py`, and most other `test/server_*.py` files) extend `ServerTestBase` (`test/utils/server_base.py`) and end with `run_server_tests(...)`. Suites that manage their own `lemond` processes (`test/server_jobs.py`), suites that drive the CLI against a persistent external server (`test/server_cli2.py`), and pure Python unit, fixture, and schema tests (`test/test_routing_fixtures.py`, `test/test_schema_lock.py`) are plain `unittest.TestCase` classes.
+- Server integration suites (`test/server_endpoints.py`, `test/server_llm.py`, and most other `test/server_*.py` files) extend `ServerTestBase` (`test/utils/server_base.py`) and end with `run_server_tests(...)`. Suites that manage their own `lemond` processes (`test/server_jobs.py`, `test/server_cluster.py`), suites that drive the CLI against a persistent external server (`test/server_cli2.py`), and pure Python unit, fixture, and schema tests (`test/test_routing_fixtures.py`, `test/test_schema_lock.py`) are plain `unittest.TestCase` classes.
 - Test methods are numbered to enforce order: `test_020_...`, with letter suffixes to insert between existing numbers (`test_021a_...`). Follow the natural sequence of the suite.
 - Use the real client SDKs (`openai`, `ollama`) rather than raw HTTP where a suite is proving API compatibility.
 - Gate tests on declared server capabilities with `@skip_if_unsupported` from `test/utils/capabilities.py`; it skips based on what the configured `--wrapped-server` / `--backend` reports supporting, not on detected hardware. Use `@requires_backend(...)` to gate on a specific backend. In practice, capability- and backend-gated tests execute on the self-hosted hardware runners and skip elsewhere.
