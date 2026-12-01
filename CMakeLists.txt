@@ -3818,6 +3818,13 @@ if(BUILD_TESTING AND EXISTS "${_RPC_SERVER_PROCESS_TEST_SRC}")
     add_cpp_ci_test(RpcServerProcessTest CI ON COMMAND test_rpc_server_process)
 endif()
 
+set(_NODE_REGISTRY_TEST_SRC "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_node_registry.cpp")
+if(BUILD_TESTING AND EXISTS "${_NODE_REGISTRY_TEST_SRC}")
+    add_executable(test_node_registry test/cpp/test_node_registry.cpp)
+    target_link_libraries(test_node_registry PRIVATE lemonade-server-core)
+    add_cpp_ci_test(NodeRegistryTest CI ON COMMAND test_node_registry)
+endif()
+
 # Needs an installed llama.cpp backend; see the comment at the top of the source.
 set(_RPC_SERVER_PROCESS_LIVE_TEST_SRC "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_rpc_server_process_live.cpp")
 if(BUILD_TESTING AND EXISTS "${_RPC_SERVER_PROCESS_LIVE_TEST_SRC}")
