@@ -83,7 +83,10 @@ json DeploymentStatus::to_json() const {
 }
 
 ClusterManager::ClusterManager(NodeRegistry& registry, ClusterHooks hooks, ClusterManagerOptions options)
-    : registry_(registry), hooks_(std::move(hooks)), options_(options) {}
+    : registry_(registry),
+      hooks_(std::move(hooks)),
+      options_(options),
+      stop_timeout_seconds_(options.stop_timeout.count()) {}
 
 ClusterManager::~ClusterManager() {
     shutdown();
@@ -127,7 +130,7 @@ std::unique_ptr<ClusterManager::Deployment> ClusterManager::validate(const Deplo
     }
     std::string backend;
     try {
-        backend = hooks_.resolve_backend(eo.value("llamacpp_backend", ""));
+        backend = hooks_.resolve_backend(spec.model, eo.value("llamacpp_backend", ""));
     } catch (const std::exception& e) {
         throw invalid(e.what());
     }
@@ -244,12 +247,13 @@ std::optional<DeploymentStatus> ClusterManager::status(const std::string& name) 
     return it->second->status;
 }
 
-void ClusterManager::shutdown() {
+void ClusterManager::shutdown(std::chrono::seconds stop_timeout) {
     std::vector<Deployment*> all;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (shut_down_) return;
         shut_down_ = true;
+        stop_timeout_seconds_ = std::min<long long>(stop_timeout_seconds_, stop_timeout.count());
         for (auto& [name, d] : deployments_) {
             d->stop_requested = true;
             d->wake.notify_all();
@@ -428,7 +432,7 @@ void ClusterManager::stop_everything(Deployment& d) {
     }
     for (size_t i = 0; i < d.status.nodes.size(); ++i) {
         if (ops[i].empty()) continue;
-        auto result = wait_for(d, ops[i], options_.stop_timeout, false);
+        auto result = wait_for(d, ops[i], std::chrono::seconds(stop_timeout_seconds_.load()), false);
         if (result && result->ok) {
             set_node(d, i, "stopped", d.status.nodes[i].error);
         } else {

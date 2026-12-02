@@ -85,6 +85,7 @@ private:
     std::unique_ptr<DownloadManager> downloads_;
     std::unique_ptr<jobs::JobManager> job_manager_;
     std::unique_ptr<cluster::NodeRegistry> node_registry_;
+    std::unique_ptr<cluster::ClusterManager> cluster_manager_;
     std::unique_ptr<cluster::WorkerOps> worker_ops_;
     std::unique_ptr<cluster::WorkerAgent> worker_agent_;
     ServerContext ctx_;

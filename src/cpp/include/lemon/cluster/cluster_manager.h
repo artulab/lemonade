@@ -77,7 +77,9 @@ public:
 // never on an HTTP handler thread.
 struct ClusterHooks {
     std::function<std::string(const std::string& model)> model_recipe;  // Throws for an unknown model
-    std::function<std::string(const std::string& option)> resolve_backend;  // e.g. "rocm" -> "rocm-stable"
+    // The backend a load of `model` would use with `option` ("" for the default),
+    // with aliases resolved, e.g. "rocm" -> "rocm-stable".
+    std::function<std::string(const std::string& model, const std::string& option)> resolve_backend;
     std::function<bool(const std::string& backend)> is_container_backend;
     // Installs the backend on the coordinator and returns its installed
     // version, which every worker must match.
@@ -119,8 +121,9 @@ public:
 
     std::optional<DeploymentStatus> status(const std::string& name) const;
 
-    // Stops the active deployment and waits for it to finish.
-    void shutdown();
+    // Stops the active deployment and waits for it to finish, waiting at most
+    // `stop_timeout` for each worker to confirm.
+    void shutdown(std::chrono::seconds stop_timeout = std::chrono::seconds(10));
 
 private:
     struct Deployment {
@@ -149,6 +152,7 @@ private:
     NodeRegistry& registry_;
     ClusterHooks hooks_;
     ClusterManagerOptions options_;
+    std::atomic<long long> stop_timeout_seconds_;
     mutable std::mutex mutex_;
     std::map<std::string, std::unique_ptr<Deployment>> deployments_;
     bool shut_down_ = false;

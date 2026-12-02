@@ -6,6 +6,7 @@
 #include <lemon/backends/llamacpp/llamacpp_runtime_env.h>
 
 using lemon::backends::llamacpp::build_llamacpp_env;
+using lemon::backends::llamacpp::resolve_llamacpp_backend;
 using EnvVars = std::vector<std::pair<std::string, std::string>>;
 
 static int passed = 0;
@@ -55,7 +56,14 @@ static void test_rocm_library_path() {
 }
 #endif
 
+static void test_backend_resolution() {
+    check(resolve_llamacpp_backend("rocm") == "rocm-stable", "rocm resolves to the stable channel by default");
+    check(resolve_llamacpp_backend("vulkan") == "vulkan" && resolve_llamacpp_backend("rocm-nightly") == "rocm-nightly",
+          "other backend names are unchanged");
+}
+
 int main() {
+    test_backend_resolution();
     test_no_env_for_vulkan_and_cpu();
 #ifdef __linux__
     test_rocm_library_path();

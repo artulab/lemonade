@@ -93,16 +93,21 @@ def lemond_version():
 class LemondProcess:
     """One lemond on a free port with its own temporary cache and config dirs."""
 
-    def __init__(self, args=None, env=None, broadcast=False, label="lemond", port=None):
+    def __init__(
+        self, args=None, env=None, broadcast=False, label="lemond", port=None, root=None
+    ):
         self.label = label
         self.port = port or free_port()
         self.admin_key = (env or {}).get("LEMONADE_ADMIN_API_KEY")
-        self.root = tempfile.mkdtemp(prefix=f"lemonade-cluster-{label}-")
+        # Reusing a stopped server's root restarts it with its saved state.
+        self.root = root or tempfile.mkdtemp(prefix=f"lemonade-cluster-{label}-")
         cache_dir = os.path.join(self.root, "cache")
         config_dir = os.path.join(self.root, "config")
-        os.makedirs(cache_dir)
-        os.makedirs(config_dir)
-        self.log_path = os.path.join(self.root, "lemond.log")
+        os.makedirs(cache_dir, exist_ok=True)
+        os.makedirs(config_dir, exist_ok=True)
+        self.log_path = os.path.join(
+            self.root, f"lemond-{self.port}-{time.time_ns()}.log"
+        )
         command = [find_lemond_binary(), cache_dir, config_dir]
         command += ["--port", str(self.port), "--host", HOST]
         if not broadcast:
@@ -215,9 +220,11 @@ class ClusterTests(unittest.TestCase):
             or self._problem_count() > self._problems_before
         )
 
-    def start(self, args=None, env=None, broadcast=False, label="lemond", port=None):
+    def start(
+        self, args=None, env=None, broadcast=False, label="lemond", port=None, root=None
+    ):
         server = LemondProcess(
-            args, env=env, broadcast=broadcast, label=label, port=port
+            args, env=env, broadcast=broadcast, label=label, port=port, root=root
         )
         self.servers.append(server)
         return server
@@ -348,6 +355,7 @@ class ClusterTests(unittest.TestCase):
                 "cluster.tokens_revoke",
                 "cluster.enroll",
                 "cluster.poll",
+                "cluster.deployments_get",
             },
         )
         self.assertEqual(removed, set())
@@ -619,6 +627,56 @@ class ClusterTests(unittest.TestCase):
         started = time.time()
         self.assertEqual(worker.stop(), 0, worker.log_text())
         self.assertLess(time.time() - started, 10)
+
+    def test_unknown_deployment_is_404(self):
+        coordinator = self.start(["--role", "coordinator"])
+        r = coordinator.get("/internal/cluster/deployments/demo")
+        self.assertEqual(r.status_code, 404, r.text)
+        self.assertEqual(r.json()["error"]["code"], "deployment_not_found")
+        standalone = self.start(label="standalone")
+        self.assertEqual(
+            standalone.get("/internal/cluster/deployments/demo").status_code, 404
+        )
+
+    def test_admin_key_guards_the_deployment_route(self):
+        key = "cluster-test-admin-key"
+        server = self.start(
+            ["--role", "coordinator"], env={"LEMONADE_ADMIN_API_KEY": key}
+        )
+        path = "/internal/cluster/deployments/demo"
+        self.assertEqual(server.get(path).status_code, 401)
+        self.assertEqual(server.get(path, key=key).status_code, 404)
+
+    def aliases(self, server):
+        r = server.get("/internal/aliases")
+        self.assertEqual(r.status_code, 200, r.text)
+        return {a["alias"]: a["target"] for a in r.json()["aliases"]}
+
+    def add_alias(self, server, alias, target="Some-Model"):
+        r = server.post("/internal/aliases", {"alias": alias, "target": target})
+        self.assertEqual(r.status_code, 200, r.text)
+
+    def test_coordinator_removes_leftover_cluster_aliases(self):
+        first = self.start(["--role", "coordinator"], label="coordinator")
+        self.add_alias(first, "cluster.old")
+        self.add_alias(first, "keep-me")
+        first.stop()
+        restarted = self.start(
+            ["--role", "coordinator"], label="coordinator", root=first.root
+        )
+        aliases = self.aliases(restarted)
+        self.assertNotIn("cluster.old", aliases)
+        self.assertEqual(aliases.get("keep-me"), "Some-Model")
+        self.assertIn(
+            "Removed the leftover cluster alias cluster.old", restarted.log_text()
+        )
+
+    def test_standalone_keeps_cluster_aliases(self):
+        first = self.start(label="standalone")
+        self.add_alias(first, "cluster.old")
+        first.stop()
+        restarted = self.start(label="standalone", root=first.root)
+        self.assertIn("cluster.old", self.aliases(restarted))
 
     def test_coordinator_shuts_down_cleanly(self):
         server = self.start(["--role", "coordinator"])

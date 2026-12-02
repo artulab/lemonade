@@ -88,18 +88,6 @@ static void push_arg(std::vector<std::string>& args,
     push_reserved(reserved, key, aliases);
 }
 
-static std::string resolve_llamacpp_backend(const std::string& backend) {
-    if (backend == "rocm") {
-        // Map "rocm" to the appropriate channel based on config
-        std::string channel = "stable";  // default to stable for now
-        if (auto* cfg = RuntimeConfig::global()) {
-            channel = cfg->rocm_channel();
-        }
-        return "rocm-" + channel;
-    }
-    return backend;
-}
-
 // The container backends are Vulkan (nathanw) and ROCm (halobox) builds of llama.cpp.
 static std::string device_api(const std::string& backend) {
     if (backend == "nathanw") return "vulkan";
@@ -185,7 +173,7 @@ static std::string get_therock_version() {
 InstallParams LlamaCppServer::get_install_params(const std::string& backend, const std::string& version) {
     InstallParams params;
 
-    const std::string resolved_backend = resolve_llamacpp_backend(backend);
+    const std::string resolved_backend = llamacpp::resolve_llamacpp_backend(backend);
 
     if (resolved_backend == "system") {
         return params; // Return empty params for system backend
@@ -293,7 +281,7 @@ void LlamaCppServer::load(const std::string& model_name,
 
     std::string llamacpp_device = options.get_option("llamacpp_device");
     std::string llamacpp_backend_option = options.get_option("llamacpp_backend");
-    std::string llamacpp_backend = resolve_llamacpp_backend(llamacpp_backend_option);
+    std::string llamacpp_backend = llamacpp::resolve_llamacpp_backend(llamacpp_backend_option);
     std::string llamacpp_args = options.get_option("llamacpp_args");
 
     RuntimeConfig::validate_backend_choice("llamacpp", llamacpp_backend_option);

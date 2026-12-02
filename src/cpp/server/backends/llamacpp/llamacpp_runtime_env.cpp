@@ -4,6 +4,7 @@
 #include <cstring>
 #include <filesystem>
 #include "lemon/backends/backend_utils.h"
+#include "lemon/runtime_config.h"
 #include "lemon/system_info.h"
 #include "lemon/utils/aixlog.hpp"
 #include "lemon/utils/path_utils.h"
@@ -18,6 +19,18 @@ using namespace lemon::utils;
 namespace lemon {
 namespace backends {
 namespace llamacpp {
+
+std::string resolve_llamacpp_backend(const std::string& backend) {
+    if (backend == "rocm") {
+        // Map "rocm" to the appropriate channel based on config
+        std::string channel = "stable";  // default to stable for now
+        if (auto* cfg = RuntimeConfig::global()) {
+            channel = cfg->rocm_channel();
+        }
+        return "rocm-" + channel;
+    }
+    return backend;
+}
 
 static bool is_llamacpp_rocm_backend(const std::string& backend) {
     return backend == "rocm-stable" || backend == "rocm-nightly";

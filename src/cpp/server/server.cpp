@@ -8,8 +8,11 @@
 
 #include "lemon/backend_manager.h"
 #include "lemon/backends/backend_utils.h"
+#include "lemon/backends/llamacpp/llamacpp.h"
+#include "lemon/backends/llamacpp/llamacpp_runtime_env.h"
 #include "lemon/backends/llamacpp/llamacpp_server.h"
 #include "lemon/cloud_provider_registry.h"
+#include "lemon/cluster/cluster_manager.h"
 #include "lemon/cluster/node_registry.h"
 #include "lemon/cluster/worker_agent.h"
 #include "lemon/cluster/worker_ops.h"
@@ -185,6 +188,63 @@ Server::Server(std::shared_ptr<RuntimeConfig> config,
         }
         node_registry_ = std::make_unique<cluster::NodeRegistry>(std::move(options));
         ctx_.node_registry = node_registry_.get();
+
+        // A deployment's alias outlives a crashed coordinator in aliases.json,
+        // and would then load the model on the coordinator alone.
+        for (const auto& [alias, target] : model_manager_->aliases()) {
+            if (alias.rfind(cluster::kDeploymentAliasPrefix, 0) == 0) {
+                model_manager_->remove_alias(alias);
+                LOG(WARNING, "Server") << "Removed the leftover cluster alias " << alias << " -> "
+                                       << target << std::endl;
+            }
+        }
+
+        cluster::ClusterHooks hooks;
+        hooks.model_recipe = [this](const std::string& model) {
+            if (!model_manager_->model_exists(model)) {
+                throw std::runtime_error("not found");
+            }
+            return model_manager_->get_model_info(model).recipe;
+        };
+        hooks.resolve_backend = [this](const std::string& model, const std::string& option) {
+            const ModelInfo info = model_manager_->get_model_info(model);
+            const json request = option.empty() ? json::object() : json{{"llamacpp_backend", option}};
+            const json value = router_->resolve_effective_options(info, RecipeOptions(info.recipe, request))
+                                   .get_option("llamacpp_backend");
+            const std::string backend = value.is_string() ? value.get<std::string>() : "";
+            if (backend.empty()) {
+                throw std::runtime_error("no llama.cpp backend is available on the coordinator");
+            }
+            return backends::llamacpp::resolve_llamacpp_backend(backend);
+        };
+        hooks.is_container_backend = [](const std::string& backend) {
+            return backends::llamacpp::descriptor.container_for(backend) != nullptr;
+        };
+        hooks.prepare_local_backend = [this](const std::string& backend, const std::atomic<bool>& cancel) {
+            backend_manager_->install_backend(
+                "llamacpp", backend, false, [&cancel](const DownloadProgress&) { return !cancel.load(); });
+            const std::string version = installed_llamacpp_version(backend);
+            if (version.empty()) {
+                throw std::runtime_error("llamacpp:" + backend + " has no installed version on the coordinator");
+            }
+            return version;
+        };
+        hooks.load = [this](const std::string& model, const json& options, std::atomic<bool>* cancel) {
+            const ModelInfo info = model_manager_->get_model_info(model);
+            router_->load_model(model, info, RecipeOptions(info.recipe, options), true,
+                                /*allow_reload_on_option_change=*/true, /*pinned=*/true,
+                                LoadPurpose::UserInference, cancel);
+        };
+        hooks.unload = [this](const std::string& model) { router_->unload_model(model); };
+        hooks.set_alias = [this](const std::string& alias, const std::string& target) {
+            std::string error;
+            if (!model_manager_->set_alias(alias, target, error)) {
+                throw std::runtime_error("could not create " + alias + ": " + error);
+            }
+        };
+        hooks.remove_alias = [this](const std::string& alias) { model_manager_->remove_alias(alias); };
+        cluster_manager_ = std::make_unique<cluster::ClusterManager>(*node_registry_, std::move(hooks));
+        ctx_.cluster_manager = cluster_manager_.get();
         LOG(INFO, "Server") << "Cluster coordinator: local node '" << node_name << "'" << std::endl;
     }
 
@@ -335,7 +395,12 @@ void Server::stop() {
     if (worker_agent_) {
         worker_agent_->stop();
     }
-    // Release waiting cluster polls first; the listener waits for its handlers.
+    // Workers receive rpc_stop through their polls, so stop deployments while
+    // the registry and the HTTP listener still serve them.
+    if (cluster_manager_) {
+        cluster_manager_->shutdown();
+    }
+    // Release waiting cluster polls next; the listener waits for its handlers.
     if (node_registry_) {
         node_registry_->shutdown();
     }

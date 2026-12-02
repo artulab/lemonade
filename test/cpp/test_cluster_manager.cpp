@@ -129,7 +129,7 @@ struct FakeHooks {
             if (model == "Unknown") throw std::runtime_error("not in the registry");
             return model == "Image-Model" ? "sd-cpp" : "llamacpp";
         };
-        h.resolve_backend = [](const std::string& option) {
+        h.resolve_backend = [](const std::string&, const std::string& option) {
             return option == "rocm" ? std::string("rocm-stable") : (option.empty() ? "vulkan" : option);
         };
         h.is_container_backend = [](const std::string& backend) { return backend == "halobox"; };

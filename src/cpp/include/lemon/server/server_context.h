@@ -17,6 +17,7 @@ class Server;
 class SystemMetricsPlatform;
 
 namespace cluster {
+class ClusterManager;
 class NodeRegistry;
 }
 
@@ -36,7 +37,8 @@ struct ServerContext {
     RuntimeConfig* config = nullptr;
     SystemMetricsPlatform* metrics = nullptr;
     jobs::JobManager* job_manager = nullptr;
-    cluster::NodeRegistry* node_registry = nullptr;  // Only in the coordinator role
+    cluster::NodeRegistry* node_registry = nullptr;      // Only in the coordinator role
+    cluster::ClusterManager* cluster_manager = nullptr;  // Only in the coordinator role
 
     HttpListener* listener = nullptr;
     RouteRegistry* registry = nullptr;
