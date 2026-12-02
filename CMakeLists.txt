@@ -3839,6 +3839,13 @@ if(BUILD_TESTING AND EXISTS "${_WORKER_OPS_TEST_SRC}")
     add_cpp_ci_test(WorkerOpsTest CI ON COMMAND test_worker_ops)
 endif()
 
+set(_CLUSTER_MANAGER_TEST_SRC "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_cluster_manager.cpp")
+if(BUILD_TESTING AND EXISTS "${_CLUSTER_MANAGER_TEST_SRC}")
+    add_executable(test_cluster_manager test/cpp/test_cluster_manager.cpp)
+    target_link_libraries(test_cluster_manager PRIVATE lemonade-server-core)
+    add_cpp_ci_test(ClusterManagerTest CI ON COMMAND test_cluster_manager)
+endif()
+
 # Needs an installed llama.cpp backend; see the comment at the top of the source.
 set(_RPC_SERVER_PROCESS_LIVE_TEST_SRC "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_rpc_server_process_live.cpp")
 if(BUILD_TESTING AND EXISTS "${_RPC_SERVER_PROCESS_LIVE_TEST_SRC}")

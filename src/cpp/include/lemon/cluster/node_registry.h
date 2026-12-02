@@ -109,9 +109,15 @@ public:
     std::vector<Operation> take_operations(const std::string& node_id, std::chrono::milliseconds wait);
 
     // Waits for the result of one operation. On timeout the operation is
-    // abandoned and a late result is dropped.
+    // abandoned and a late result is dropped, unless abandon_on_timeout is
+    // false, which lets a caller wait in slices.
     std::optional<OperationResult> wait_result(const std::string& operation_id,
-                                               std::chrono::milliseconds timeout);
+                                               std::chrono::milliseconds timeout,
+                                               bool abandon_on_timeout = true);
+
+    // False once the operation's result was taken, it was abandoned, or its
+    // node went offline or was replaced.
+    bool operation_pending(const std::string& operation_id) const;
 
     std::vector<NodeInfo> list() const;
 

@@ -271,6 +271,13 @@ static void test_results() {
     reg.heartbeat(b.node_id, json::object(), {OperationResult{op2, true, {}, ""}});
     check(!reg.wait_result(op2, 0ms), "a result after the timeout is dropped");
 
+    const std::string op_sliced = reg.enqueue(b.node_id, "rpc_start", json::object());
+    check(!reg.wait_result(op_sliced, 10ms, false) && reg.operation_pending(op_sliced),
+          "a sliced wait keeps the operation pending");
+    reg.heartbeat(b.node_id, json::object(), {OperationResult{op_sliced, true, {}, ""}});
+    check(reg.wait_result(op_sliced, 10ms, false).has_value() && !reg.operation_pending(op_sliced),
+          "a sliced wait still receives the result");
+
     const std::string op3 = reg.enqueue(b.node_id, "rpc_start", json::object());
     auto lost = std::async(std::launch::async, [&] { return reg.wait_result(op3, 5000ms); });
     std::this_thread::sleep_for(50ms);
@@ -280,6 +287,7 @@ static void test_results() {
     reg.expire();
     check(!lost.get() && Clock::now() - start < 2000ms,
           "a waiter is released when its node goes offline");
+    check(!reg.operation_pending(op3), "an offline node's operation is no longer pending");
 }
 
 static void test_shutdown() {

@@ -239,7 +239,8 @@ std::vector<Operation> NodeRegistry::take_operations(const std::string& node_id,
 }
 
 std::optional<OperationResult> NodeRegistry::wait_result(const std::string& operation_id,
-                                                         std::chrono::milliseconds timeout) {
+                                                         std::chrono::milliseconds timeout,
+                                                         bool abandon_on_timeout) {
     std::unique_lock<std::mutex> lock(mutex_);
     changed_.wait_for(lock, timeout, [&] {
         auto it = pending_.find(operation_id);
@@ -249,9 +250,17 @@ std::optional<OperationResult> NodeRegistry::wait_result(const std::string& oper
     if (it == pending_.end()) {
         return std::nullopt;
     }
+    if (!it->second.result && !abandon_on_timeout) {
+        return std::nullopt;
+    }
     std::optional<OperationResult> result = std::move(it->second.result);
     pending_.erase(it);
     return result;
+}
+
+bool NodeRegistry::operation_pending(const std::string& operation_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return pending_.count(operation_id) > 0;
 }
 
 std::vector<NodeInfo> NodeRegistry::list() const {
