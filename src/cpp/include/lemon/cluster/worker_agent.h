@@ -3,12 +3,12 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <functional>
 #include <map>
 #include <mutex>
 #include <string>
 #include <thread>
-#include <vector>
 #include <nlohmann/json.hpp>
 #include <lemon/utils/cancel_token.h>
 
@@ -42,9 +42,11 @@ using Transport = std::function<TransportReply(const std::string& url, const std
 using OperationHandler = std::function<json(const json& args)>;
 
 // Runs on a worker: enrolls with the coordinator using the join token, then
-// polls in a loop, running each operation it receives and reporting the result
-// with the next poll. Retries with backoff while the coordinator is unreachable
-// and re-enrolls when the coordinator no longer knows this node.
+// polls in a loop. Operations it receives run one at a time on a separate
+// thread, so polling, and with it the node's lease, continues during a long
+// operation; each result goes out with the first poll after it finishes.
+// Retries with backoff while the coordinator is unreachable and re-enrolls
+// when the coordinator no longer knows this node.
 class WorkerAgent {
 public:
     // An empty transport uses utils::HttpClient.
@@ -54,23 +56,32 @@ public:
     WorkerAgent(const WorkerAgent&) = delete;
     WorkerAgent& operator=(const WorkerAgent&) = delete;
 
-    // Handlers and the status provider must be set before start().
+    // Handlers and callbacks must be set before start().
     void register_handler(const std::string& type, OperationHandler handler);
     void set_status_provider(std::function<json()> provider);
+    // Called when no poll has succeeded for the lease, or when the coordinator
+    // no longer knows this node. Either way the coordinator has dropped this
+    // node's work, so whatever it started must stop.
+    void set_on_coordinator_lost(std::function<void(const std::string& reason)> callback);
 
     void start();
 
-    // Aborts a poll in flight and joins the thread. Safe to call repeatedly.
+    // Aborts a poll in flight and joins both threads. A running operation is
+    // waited for, so its owner must cancel it first. Safe to call repeatedly.
     void stop();
 
     // Empty until enrolled, and again after the coordinator rejects this node.
     std::string node_id() const;
 
 private:
+    using Clock = std::chrono::steady_clock;
+
     void run();
+    void run_operations();
     bool enroll();
     bool poll();
-    void run_operations(const json& operations);
+    void lose_identity(const std::string& reason);
+    void check_lease();
     void wait_backoff();
     void reset_backoff();
     void log_problem(const std::string& message, bool error = false);
@@ -80,18 +91,28 @@ private:
     Transport transport_;
     std::map<std::string, OperationHandler> handlers_;
     std::function<json()> status_provider_;
+    std::function<void(const std::string&)> on_coordinator_lost_;
 
     std::thread thread_;
+    std::thread executor_;
     std::atomic<bool> stopping_{false};
     std::mutex wait_mutex_;
     std::condition_variable wait_cv_;
 
-    // Owned by the agent thread, except node_id_, which node_id() reads.
+    // Shared between the poll thread and the executor.
+    std::mutex ops_mutex_;
+    std::condition_variable ops_cv_;
+    std::deque<json> queued_operations_;
+    json pending_results_ = json::array();
+
+    // Owned by the poll thread, except node_id_, which node_id() reads.
     mutable std::mutex state_mutex_;
     std::string node_id_;
     std::string node_token_;
     long poll_seconds_ = 0;
-    json pending_results_ = json::array();
+    long lease_seconds_ = 0;
+    Clock::time_point last_contact_;
+    bool lost_reported_ = false;
     std::chrono::milliseconds backoff_{0};
     std::string last_problem_;
 };

@@ -35,30 +35,7 @@
 #include <winsock2.h>
 #include <windows.h>
 
-// ---------------------------------------------------------------------------
-// Windows Job Object — ensures child processes (llama-server, etc.) are
-// automatically killed when LemonadeServer.exe exits for ANY reason
-// (graceful quit, crash, taskkill, installer uninstall).
-// ---------------------------------------------------------------------------
-static HANDLE g_job_object = nullptr;
-
-static void create_child_process_job() {
-    g_job_object = CreateJobObjectA(nullptr, nullptr);
-    if (!g_job_object) return;
-
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION jeli = {};
-    jeli.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    SetInformationJobObject(g_job_object,
-                            JobObjectExtendedLimitInformation,
-                            &jeli, sizeof(jeli));
-
-    // Assign current process to the job.  All child processes created via
-    // CreateProcess will inherit the job (unless CREATE_BREAKAWAY_FROM_JOB
-    // is used, which our ProcessManager does not).  When the last handle to
-    // the job is closed (i.e. when this process exits), Windows terminates
-    // every remaining process in the job.
-    AssignProcessToJobObject(g_job_object, GetCurrentProcess());
-}
+#include <lemon/utils/child_process_job.h>
 #else
 #include <csignal>
 #include <unistd.h>
@@ -143,9 +120,7 @@ static bool wait_for_server(const std::string& clean_host, int clean_port, bool 
 #ifdef _WIN32
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
-    // Create a job object so that all child processes (llama-server, etc.)
-    // are automatically killed when this process exits.
-    create_child_process_job();
+    lemon::utils::kill_children_on_exit();
 
     // Single instance check — prevents running alongside lemond
     if (lemon::SingleInstance::IsAnotherInstanceRunning("Router")) {

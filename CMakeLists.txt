@@ -3832,6 +3832,13 @@ if(BUILD_TESTING AND EXISTS "${_WORKER_AGENT_TEST_SRC}")
     add_cpp_ci_test(WorkerAgentTest CI ON COMMAND test_worker_agent)
 endif()
 
+set(_WORKER_OPS_TEST_SRC "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_worker_ops.cpp")
+if(BUILD_TESTING AND EXISTS "${_WORKER_OPS_TEST_SRC}")
+    add_executable(test_worker_ops test/cpp/test_worker_ops.cpp)
+    target_link_libraries(test_worker_ops PRIVATE lemonade-server-core)
+    add_cpp_ci_test(WorkerOpsTest CI ON COMMAND test_worker_ops)
+endif()
+
 # Needs an installed llama.cpp backend; see the comment at the top of the source.
 set(_RPC_SERVER_PROCESS_LIVE_TEST_SRC "${CMAKE_CURRENT_SOURCE_DIR}/test/cpp/test_rpc_server_process_live.cpp")
 if(BUILD_TESTING AND EXISTS "${_RPC_SERVER_PROCESS_LIVE_TEST_SRC}")

@@ -8,6 +8,8 @@
 #include "lemon/backends/llamacpp/llamacpp.h"
 #include "lemon/backends/llamacpp/llamacpp_runtime_env.h"
 #include "lemon/backends/llamacpp/llamacpp_server.h"
+#include "lemon/cluster/child_supervisor.h"
+#include "lemon/cluster/pid_file.h"
 #include "lemon/runtime_config.h"
 #include "lemon/utils/aixlog.hpp"
 #include "lemon/utils/path_utils.h"
@@ -132,6 +134,20 @@ std::vector<std::string> build_rpc_server_args(const RpcServerOptions& options) 
     return args;
 }
 
+std::vector<std::string> supervised_command(const std::string& lemond, const std::string& pid_file,
+                                            const std::string& program,
+                                            const std::vector<std::string>& args) {
+    std::vector<std::string> command = {lemond, kSuperviseChildFlag};
+    if (!pid_file.empty()) {
+        command.push_back("--pid-file");
+        command.push_back(pid_file);
+    }
+    command.push_back("--");
+    command.push_back(program);
+    command.insert(command.end(), args.begin(), args.end());
+    return command;
+}
+
 std::string find_rpc_server_binary(const std::string& dir) {
     const fs::path base = utils::path_from_utf8(dir);
     for (const char* name : {"ggml-rpc-server", "rpc-server"}) {
@@ -165,6 +181,13 @@ void RpcServerProcess::start(const RpcServerOptions& options) {
     ServerCommand command;
     command.program = binary;
     command.args = build_rpc_server_args(options);
+    if (options.use_supervisor) {
+        const std::string lemond = utils::path_to_utf8(
+            utils::path_from_utf8(utils::get_executable_dir()) / (std::string("lemond") + kExeSuffix));
+        std::vector<std::string> wrapped = supervised_command(lemond, options.pid_file, binary, command.args);
+        command.program = wrapped.front();
+        command.args.assign(wrapped.begin() + 1, wrapped.end());
+    }
     command.env = backends::llamacpp::build_llamacpp_env(options.backend, binary, options.device);
     if (options.use_cache) {
         command.env.push_back(
@@ -206,6 +229,11 @@ void RpcServerProcess::start(const RpcServerOptions& options) {
     }
 
     endpoint_ = endpoint;
+    pid_file_ = options.pid_file;
+    // The supervisor records the server's own pid; without it, record it here.
+    if (!options.use_supervisor) {
+        write_pid_file(pid_file_, process_->handle().pid, binary);
+    }
     LOG(INFO, "RpcServer") << "Ready on " << endpoint_ << " (PID " << process_->handle().pid << ")"
                            << std::endl;
 }
@@ -220,6 +248,8 @@ void RpcServerProcess::stop_locked() {
         process_->stop();
         process_.reset();
     }
+    remove_pid_file(pid_file_);
+    pid_file_.clear();
     endpoint_.clear();
 }
 

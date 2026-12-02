@@ -1,13 +1,18 @@
 #include "lemon/server.h"
 
+#include <cctype>
+#include <fstream>
 #include <stdexcept>
 
 #include <lemon/utils/aixlog.hpp>
 
 #include "lemon/backend_manager.h"
+#include "lemon/backends/backend_utils.h"
+#include "lemon/backends/llamacpp/llamacpp_server.h"
 #include "lemon/cloud_provider_registry.h"
 #include "lemon/cluster/node_registry.h"
 #include "lemon/cluster/worker_agent.h"
+#include "lemon/cluster/worker_ops.h"
 #include "lemon/jobs/job_manager.h"
 #include "lemon/model_manager.h"
 #include "lemon/router.h"
@@ -24,6 +29,8 @@
 #include "lemon/server/web_ui.h"
 #include "lemon/system_metrics_platform.h"
 #include "lemon/utils/http_client.h"
+#include "lemon/utils/path_utils.h"
+#include "lemon/utils/process_manager.h"
 #include "lemon/version.h"
 #include "telemetry.h"
 
@@ -61,6 +68,18 @@ std::string local_hostname() {
         return "";
     }
     return buffer;
+}
+
+std::string installed_llamacpp_version(const std::string& backend) {
+    const std::string path =
+        backends::BackendUtils::get_installed_version_file(*backends::llamacpp::spec(), backend);
+    std::ifstream in(utils::path_from_utf8(path));
+    std::string version;
+    std::getline(in, version);
+    while (!version.empty() && std::isspace(static_cast<unsigned char>(version.back()))) {
+        version.pop_back();
+    }
+    return version;
 }
 
 } // namespace
@@ -170,12 +189,30 @@ Server::Server(std::shared_ptr<RuntimeConfig> config,
     }
 
     if (cluster_settings.role == cluster::ClusterRole::Worker) {
+        cluster::WorkerOpsDeps deps;
+        deps.install_backend = [this](const std::string& backend,
+                                      const std::function<bool()>& cancelled) {
+            backend_manager_->install_backend(
+                "llamacpp", backend, false,
+                [cancelled](const DownloadProgress&) { return !cancelled(); });
+        };
+        deps.installed_version = installed_llamacpp_version;
+        deps.make_rpc_server = [] { return std::make_unique<cluster::RpcServerProcess>(); };
+        deps.free_port = [](int start) { return utils::ProcessManager::find_free_port(start); };
+        deps.pid_file = utils::path_to_utf8(utils::path_from_utf8(cache_dir) / "cluster" / "rpc-server.pid");
+        worker_ops_ = std::make_unique<cluster::WorkerOps>(std::move(deps));
+
         cluster::WorkerAgentOptions options;
         options.controller_url = cluster_settings.controller_url;
         options.join_token = cluster_settings.join_token;
         options.node_name = node_name;
         options.lemonade_version = LEMON_VERSION_STRING;
         worker_agent_ = std::make_unique<cluster::WorkerAgent>(std::move(options));
+        cluster::WorkerOps* ops = worker_ops_.get();
+        worker_agent_->register_handler("rpc_start", [ops](const json& args) { return ops->rpc_start(args); });
+        worker_agent_->register_handler("rpc_stop", [ops](const json& args) { return ops->rpc_stop(args); });
+        worker_agent_->set_status_provider([ops] { return ops->status(); });
+        worker_agent_->set_on_coordinator_lost([ops](const std::string& reason) { ops->stop_all(reason); });
         worker_agent_->start();
         LOG(INFO, "Server") << "Cluster worker '" << node_name << "' joining "
                             << cluster_settings.controller_url << std::endl;
@@ -291,6 +328,10 @@ void Server::run() {
 
 void Server::stop() {
     std::lock_guard<std::mutex> lock(stop_mutex_);
+    // Cancel a running install first: the agent waits for its operation thread.
+    if (worker_ops_) {
+        worker_ops_->shutdown();
+    }
     if (worker_agent_) {
         worker_agent_->stop();
     }

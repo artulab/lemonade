@@ -1,3 +1,4 @@
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -169,22 +170,34 @@ static void test_runs_operations_and_reports_results() {
     agent.register_handler("echo", [](const json& args) { return args; });
     agent.register_handler("boom", [](const json&) -> json { throw std::runtime_error("bad thing"); });
     agent.start();
-    fake.wait_until([&] { return fake.count("/poll") >= 3; });
+    fake.wait_until([&] {
+        size_t n = 0;
+        for (const auto& p : fake.calls("/poll")) n += p.body["results"].size();
+        return n >= 3;
+    });
+    fake.wait_until([&] { return false; }, 100ms);  // a few more polls must not resend
     agent.stop();
 
-    auto polls = fake.calls("/poll");
-    const json results = polls.size() >= 2 ? polls[1].body["results"] : json::array();
-    check(results.size() == 3, "results of all three operations arrive with the next poll");
+    // Operations run in the background, so their results may span several polls.
+    std::map<std::string, json> results;
+    int deliveries = 0;
+    for (const auto& p : fake.calls("/poll")) {
+        for (const auto& r : p.body["results"]) {
+            results[r["id"].get<std::string>()] = r;
+            ++deliveries;
+        }
+    }
+    check(results.size() == 3, "results of all three operations arrive");
+    check(deliveries == 3, "each result is sent once");
     if (results.size() == 3) {
-        check(results[0]["id"] == "op-1" && results[0]["ok"] == true && results[0]["data"]["x"] == 1,
+        check(results["op-1"]["ok"] == true && results["op-1"]["data"]["x"] == 1,
               "a handler's return value becomes the result data");
-        check(results[1]["ok"] == false && results[1]["error"] == "bad thing",
+        check(results["op-2"]["ok"] == false && results["op-2"]["error"] == "bad thing",
               "a handler's exception becomes the result error");
-        check(results[2]["ok"] == false &&
-                  results[2]["error"].get<std::string>().find("unknown operation type") != std::string::npos,
+        check(results["op-3"]["ok"] == false &&
+                  results["op-3"]["error"].get<std::string>().find("unknown operation type") != std::string::npos,
               "an unknown operation type is an error result");
     }
-    check(polls.size() >= 3 && polls[2].body["results"].empty(), "results are sent once");
 }
 
 static void test_results_survive_a_failed_poll() {
@@ -270,6 +283,84 @@ static void test_joins_once_the_coordinator_is_reachable() {
           "enrollment is retried until the coordinator can be reached");
 }
 
+static void test_a_slow_operation_does_not_stop_polling() {
+    FakeCoordinator fake;
+    fake.respond = [](const Call& c, int index, const CancelToken&) {
+        if (c.url.find("/enroll") != std::string::npos) return enrolled("node-1", "secret-1");
+        if (index == 1) return operations({{{"id", "op-1"}, {"type", "slow"}, {"args", json::object()}}});
+        return operations();
+    };
+    std::atomic<bool> release{false};
+    WorkerAgent agent(options(), fake.transport());
+    agent.register_handler("slow", [&release](const json&) -> json {
+        while (!release) std::this_thread::sleep_for(5ms);
+        return {{"done", true}};
+    });
+    agent.start();
+    const bool kept_polling = fake.wait_until([&] { return fake.count("/poll") >= 5; });
+    const bool no_result_yet = [&] {
+        for (const auto& p : fake.calls("/poll")) {
+            if (!p.body["results"].empty()) return false;
+        }
+        return true;
+    }();
+    release = true;
+    const bool delivered = fake.wait_until([&] {
+        for (const auto& p : fake.calls("/poll")) {
+            if (!p.body["results"].empty() && p.body["results"][0]["id"] == "op-1") return true;
+        }
+        return false;
+    });
+    agent.stop();
+    check(kept_polling && no_result_yet, "polling continues while an operation runs");
+    check(delivered, "the result is sent once the operation finishes");
+}
+
+static void test_coordinator_lost_on_401() {
+    FakeCoordinator fake;
+    fake.respond = [](const Call& c, int index, const CancelToken&) {
+        if (c.url.find("/enroll") != std::string::npos) return enrolled("node-1", "secret-1");
+        if (index == 1) return error_reply(401, "invalid_token");
+        return operations();
+    };
+    std::atomic<int> lost{0};
+    WorkerAgent agent(options(), fake.transport());
+    agent.set_on_coordinator_lost([&lost](const std::string&) { ++lost; });
+    agent.start();
+    fake.wait_until([&] { return fake.count("/enroll") >= 2 && fake.count("/poll") >= 2; });
+    agent.stop();
+    check(lost == 1, "a 401 on a poll reports the coordinator lost once");
+}
+
+static void test_coordinator_lost_after_the_lease() {
+    FakeCoordinator fake;
+    fake.respond = [](const Call& c, int index, const CancelToken&) -> TransportReply {
+        if (c.url.find("/enroll") != std::string::npos) {
+            return {200, json{{"node_id", "node-1"}, {"node_token", "secret-1"},
+                              {"poll_seconds", 1}, {"lease_seconds", 1}}.dump()};
+        }
+        if (index == 1) return operations();
+        throw std::runtime_error("connection refused");
+    };
+    std::atomic<int> lost{0};
+    std::string reason;
+    std::mutex reason_mutex;
+    WorkerAgent agent(options(), fake.transport());
+    agent.set_on_coordinator_lost([&](const std::string& why) {
+        std::lock_guard<std::mutex> lock(reason_mutex);
+        reason = why;
+        ++lost;
+    });
+    agent.start();
+    const bool reported = fake.wait_until([&] { return lost.load() >= 1; }, 5000ms);
+    std::this_thread::sleep_for(300ms);
+    agent.stop();
+    std::lock_guard<std::mutex> lock(reason_mutex);
+    check(reported && lost == 1 && reason.find("no contact") != std::string::npos,
+          "losing contact for longer than the lease reports the coordinator lost once");
+    check(fake.count("/enroll") == 1, "the identity is kept while the coordinator is only unreachable");
+}
+
 static void test_stop_aborts_a_poll_in_flight() {
     FakeCoordinator fake;
     fake.respond = [](const Call& c, int, const CancelToken& cancel) -> TransportReply {
@@ -310,6 +401,9 @@ int main() {
     test_retries_a_rejected_join_token();
     test_waits_for_a_held_name();
     test_joins_once_the_coordinator_is_reachable();
+    test_a_slow_operation_does_not_stop_polling();
+    test_coordinator_lost_on_401();
+    test_coordinator_lost_after_the_lease();
     test_stop_aborts_a_poll_in_flight();
     test_stop_interrupts_a_backoff();
     std::printf("\n%d passed, %d failed\n", passed, failures);

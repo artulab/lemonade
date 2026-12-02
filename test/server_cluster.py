@@ -627,6 +627,85 @@ class ClusterTests(unittest.TestCase):
         self.assertLess(time.time() - started, EXIT_TIMEOUT)
 
 
+@unittest.skipUnless(
+    os.name == "posix", "Windows ties children to lemond with a job object"
+)
+class ChildSupervisorTests(unittest.TestCase):
+    """lemond --supervise-child, which stops the RPC server when lemond exits on
+    platforms without a parent-death signal (macOS)."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="lemonade-supervisor-")
+        self.pid_file = os.path.join(self.tmp, "child.pid")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def supervise(self, *program):
+        return [
+            find_lemond_binary(),
+            "--supervise-child",
+            "--pid-file",
+            self.pid_file,
+            "--",
+            *program,
+        ]
+
+    def child_pid(self):
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            if os.path.exists(self.pid_file):
+                with open(self.pid_file, encoding="utf-8") as f:
+                    first = f.readline().strip()
+                if first:
+                    return int(first)
+            time.sleep(0.05)
+        self.fail("the supervisor did not write its pid file")
+
+    def wait_gone(self, pid, timeout=10):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            time.sleep(0.05)
+        return False
+
+    def test_passes_the_exit_code_on(self):
+        result = subprocess.run(
+            self.supervise("sh", "-c", "exit 3"), timeout=EXIT_TIMEOUT, check=False
+        )
+        self.assertEqual(result.returncode, 3)
+
+    def test_unknown_program_exits_127(self):
+        result = subprocess.run(
+            self.supervise("/nonexistent/program"),
+            capture_output=True,
+            timeout=EXIT_TIMEOUT,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 127)
+
+    def test_sigterm_stops_the_child(self):
+        supervisor = subprocess.Popen(self.supervise("sleep", "300"))
+        child = self.child_pid()
+        supervisor.terminate()
+        supervisor.wait(timeout=EXIT_TIMEOUT)
+        self.assertTrue(self.wait_gone(child), "the child outlived its supervisor")
+        self.assertFalse(os.path.exists(self.pid_file))
+
+    def test_parent_death_stops_the_child(self):
+        # A shell stands in for lemond. Killing it with SIGKILL gives the
+        # supervisor no signal, so it must notice that its parent changed.
+        command = " ".join(f"'{part}'" for part in self.supervise("sleep", "300"))
+        parent = subprocess.Popen(["sh", "-c", f"{command} & wait"])
+        child = self.child_pid()
+        parent.kill()
+        parent.wait(timeout=EXIT_TIMEOUT)
+        self.assertTrue(self.wait_gone(child), "the child outlived lemond")
+
+
 def parse_args():
     global _LEMOND_BINARY
     parser = argparse.ArgumentParser(description="Cluster mode tests")

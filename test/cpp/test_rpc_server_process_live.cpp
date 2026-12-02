@@ -4,6 +4,8 @@
 //   LEMONADE_TEST_RPC_BACKEND=cpu|vulkan|rocm-stable|... (default: cpu)
 //   LEMONADE_TEST_RPC_HOLD_SECONDS=N keeps the server up so a llama-server
 //   can be pointed at it with --rpc by hand.
+//   LEMONADE_TEST_RPC_SUPERVISOR=1 runs it under lemond's supervisor mode, as on
+//   macOS, and LEMONADE_TEST_RPC_PID_FILE=PATH records it there.
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -48,6 +50,8 @@ int main() {
     options.bind_host = "127.0.0.1";
     options.port = lemon::utils::ProcessManager::find_free_port(50052);
     options.use_cache = true;
+    options.use_supervisor = env_or("LEMONADE_TEST_RPC_SUPERVISOR", options.use_supervisor ? "1" : "0") == "1";
+    options.pid_file = env_or("LEMONADE_TEST_RPC_PID_FILE", "");
 
     RpcServerProcess server;
     try {

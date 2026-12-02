@@ -1,10 +1,12 @@
 #include <lemon/server.h>
 
 #include <lemon/cli_parser.h>
+#include <lemon/cluster/child_supervisor.h>
 #include <lemon/config_file.h>
 #include <lemon/logging_config.h>
 #include <lemon/system_info.h>
 #include <lemon/utils/aixlog.hpp>
+#include <lemon/utils/child_process_job.h>
 #include <lemon/utils/http_client.h>
 #include <lemon/utils/json_utils.h>
 #include <lemon/utils/path_utils.h>
@@ -136,6 +138,11 @@ void signal_handler(int signal) {
 }
 
 int main(int argc, char** argv) {
+#ifndef _WIN32
+    if (argc > 1 && std::string(argv[1]) == cluster::kSuperviseChildFlag) {
+        return cluster::run_child_supervisor(argc, argv);
+    }
+#endif
 #if defined(__GLIBC__)
     // mallopt() is process-wide and MT-Unsafe. Apply it before initializing
     // telemetry or constructing Server, both of which start worker threads.
@@ -244,6 +251,12 @@ int main(int argc, char** argv) {
             LOG(INFO) << "  Telemetry: disabled" << std::endl;
         }
 
+#ifdef _WIN32
+        // A worker's RPC server must not outlive it; the tray app does this for itself.
+        if (cli_config.cluster.role == cluster::ClusterRole::Worker) {
+            utils::kill_children_on_exit();
+        }
+#endif
         Server server(config, cli_config.cache_dir, cli_config.config_dir, cli_config.cluster);
 
         g_server_instance = &server;
