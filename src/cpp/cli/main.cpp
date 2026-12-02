@@ -4,6 +4,7 @@
 #include "lemon_cli/hf_pull.h"
 #include "lemon_cli/bench.h"
 #include "lemon_cli/chat_repl.h"
+#include "lemon_cli/cluster_commands.h"
 #include <lemon_cli/agent_config_file.h>
 #include <lemon/model_types.h>
 #include <lemon/recipe_options.h>
@@ -1647,6 +1648,8 @@ int main(int argc, char* argv[]) {
     CLI::App* cloud_list_cmd = cloud_cmd->add_subcommand("list", "List installed cloud providers")->group("Subcommands");
     cloud_list_cmd->add_flag("--json", config.json_output, "Output providers as JSON");
 
+    lemon_cli::ClusterCommands cluster_commands(app);
+
     // Pull options
     pull_cmd->add_option("model", config.model,
         "Registered model name, registry checkpoint (owner/repo[:variant]), or model URL")
@@ -1978,6 +1981,8 @@ int main(int argc, char* argv[]) {
         // No subcommand specified: print help.
         std::cout << cloud_cmd->help() << std::endl;
         return 0;
+    } else if (cluster_commands.selected()) {
+        return cluster_commands.run(client, config.host, config.port, config.is_ssl);
     } else if (launch_cmd->count() > 0) {
         return handle_launch_command(client, config);
     } else if (logs_cmd->count() > 0) {

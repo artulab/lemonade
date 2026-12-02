@@ -39,6 +39,7 @@ The `lemonade` CLI is the primary tool for interacting with Lemonade Server from
 | `logs`              | Open server logs in the web UI. |
 | `backends`          | List supported recipes and backends or list all available recipes and backends with `--all`. Use `install` or `uninstall` to manage backends. |
 | `cloud`             | Manage cloud OpenAI-compatible providers. See command options [below](#options-for-cloud). |
+| `cluster`           | Run one model across several machines (experimental). See command options [below](#options-for-cluster). |
 | `scan`              | Scan for network beacons on the local network. See command options [below](#options-for-scan). |
 | `telemetry`         | Dynamically enable or disable telemetry tracing. See command options [below](#options-for-telemetry). |
 
@@ -918,6 +919,120 @@ lemonade telemetry on
 
 # Disable telemetry tracing dynamically
 lemonade telemetry off
+```
+
+## Options for cluster
+
+> **Experimental.** The commands and their output may change.
+
+The `cluster` command runs one llama.cpp model across several machines. One `lemond` is the coordinator and the others are workers. The model loads on the coordinator, and llama.cpp spreads its layers over each worker's RPC server.
+
+- Run these commands against the coordinator: a `lemond` started with `--role coordinator`.
+- Against any other server they fail with "not a cluster coordinator".
+- When the server sets `LEMONADE_ADMIN_API_KEY`, set the same variable for the CLI.
+
+```bash
+lemonade cluster [token|nodes|deploy|status|stop]
+```
+
+### `cluster token create`
+
+Create a join token, then print a command that starts a worker with it.
+
+```bash
+lemonade cluster token create [--ttl SECONDS] [--json]
+```
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `--ttl SECONDS` | Seconds the token stays valid | Never expires |
+| `--json` | Print the token as JSON | Text |
+
+- Any number of workers can join with one token.
+- Tokens live in the coordinator's memory. After a coordinator restart, create a new one.
+
+Start a worker on another machine. The token goes in the environment, so it stays out of the process list:
+
+```bash
+LEMONADE_CLUSTER_JOIN_TOKEN=TOKEN lemond --role worker \
+  --controller http://COORDINATOR:13305 --name node-b
+```
+
+### `cluster token revoke`
+
+Stop new workers from joining with a token. Workers that already joined keep working.
+
+```bash
+lemonade cluster token revoke TOKEN
+```
+
+### `cluster nodes`
+
+List the coordinator and its workers.
+
+```bash
+lemonade cluster nodes [--json]
+```
+
+| Column | Meaning |
+|--------|---------|
+| `STATE` | `online`, or `offline` when a worker stopped polling |
+| `HEARTBEAT` | Time since the worker last polled |
+| `RPC SERVER` | The worker's RPC server endpoint while a deployment uses it |
+
+### `cluster deploy`
+
+Run a model across nodes. The command waits and prints each state until the model is `serving`.
+
+```bash
+lemonade cluster deploy MODEL --nodes NODE[,NODE...] --ctx-size N [options]
+```
+
+| Option | Required | Description |
+|--------|----------|-------------|
+| `MODEL` | Yes | A llama.cpp model registered on the coordinator |
+| `--nodes NODES` | Yes | Comma-separated node names. At least one must be a worker. |
+| `--ctx-size N` | Yes | Context size |
+| `--name NAME` | No | Deployment name. Default: the model name. |
+| `--llamacpp BACKEND` | No | llama.cpp backend on every node, e.g. `vulkan` or `rocm` |
+| `--llamacpp-args ARGS` | No | Extra `llama-server` arguments for the coordinator |
+| `--no-rpc-cache` | No | Do not cache model tensors on the workers |
+| `--no-wait` | No | Return once the server accepts the deployment |
+
+- The model is served as `cluster.NAME`. Use that name in API requests.
+- One deployment can run at a time.
+- With a ROCm backend, flash attention is off on the coordinator unless `--llamacpp-args` sets it.
+- Exit code `0` means serving and `1` means failed, with the reason printed.
+- Ctrl-C stops waiting only. The deployment continues.
+
+### `cluster status`
+
+Show a deployment's state, backend, arguments and nodes.
+
+```bash
+lemonade cluster status NAME [--json]
+```
+
+### `cluster stop`
+
+Stop a deployment and wait until it is `stopped`. Running it again is safe.
+
+```bash
+lemonade cluster stop NAME [--no-wait]
+```
+
+**Example:**
+
+```bash
+# On the coordinator
+lemond --role coordinator
+lemonade cluster token create
+
+# On each worker, run the printed command, then on the coordinator:
+lemonade cluster nodes
+lemonade cluster deploy Qwen3-4B-Instruct-2507-GGUF --nodes node-b --ctx-size 4096 --llamacpp vulkan
+lemonade cluster status Qwen3-4B-Instruct-2507-GGUF
+lemonade cluster stop Qwen3-4B-Instruct-2507-GGUF
 ```
 
 ## Options for bench

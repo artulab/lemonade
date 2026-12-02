@@ -2006,7 +2006,8 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           python -m pip install requests
-          python test/server_cluster.py --lemond-binary "lemonade-embeddable-$($env:LEMONADE_VERSION)-windows-x64\lemond.exe"
+          $archiveDir = "lemonade-embeddable-$($env:LEMONADE_VERSION)-windows-x64"
+          python test/server_cluster.py --lemond-binary "$archiveDir\lemond.exe" --cli-binary "$archiveDir\lemonade.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Cleanup processes (Windows)
@@ -2272,7 +2273,7 @@ jobs:
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         shell: bash
         run: |
-          .venv/bin/python test/server_cluster.py --lemond-binary lemond
+          .venv/bin/python test/server_cluster.py --lemond-binary lemond --cli-binary lemonade
 
       - name: Test eviction
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
@@ -2652,7 +2653,7 @@ jobs:
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         shell: bash
         run: |
-          $VENV_PYTHON test/server_cluster.py --lemond-binary "$LEMOND_BINARY"
+          $VENV_PYTHON test/server_cluster.py --lemond-binary "$LEMOND_BINARY" --cli-binary "$CLI_BINARY"
 
       - name: Test router
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}

@@ -5,11 +5,12 @@ config directories, so no server needs to be running and nothing touches the
 user's Lemonade setup.
 
 Usage:
-    python test/server_cluster.py [--lemond-binary PATH]
+    python test/server_cluster.py [--lemond-binary PATH] [--cli-binary PATH]
 """
 
 import argparse
 import ctypes
+import json
 import os
 import re
 import shutil
@@ -30,6 +31,7 @@ NODE_NAME_RULE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 STARTUP_TIMEOUT = 60
 EXIT_TIMEOUT = 30
 _LEMOND_BINARY = None
+_CLI_BINARY = None
 
 # Stripped from every lemond's environment unless a test passes it explicitly,
 # so a key exported in the developer's shell cannot change the results.
@@ -67,6 +69,14 @@ def find_lemond_binary():
     raise FileNotFoundError(
         "could not locate the lemond binary; build it or pass --lemond-binary"
     )
+
+
+def find_cli_binary():
+    if _CLI_BINARY:
+        return resolve_binary(_CLI_BINARY)
+    lemond = find_lemond_binary()
+    name = "lemonade.exe" if lemond.endswith(".exe") else "lemonade"
+    return os.path.join(os.path.dirname(lemond), name)
 
 
 def free_port():
@@ -359,6 +369,27 @@ class ClusterTestCase(unittest.TestCase):
     def node_named(self, server, name):
         nodes = server.get("/internal/cluster/nodes").json()["nodes"]
         return next((n for n in nodes if n["name"] == name), None)
+
+    def cli(self, server, *args, timeout=60):
+        return subprocess.run(
+            [find_cli_binary(), "--host", HOST, "--port", str(server.port)]
+            + ["--no-discovery", "cluster"]
+            + list(args),
+            env=isolated_env(),
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+
+    def cli_ok(self, server, *args, timeout=60):
+        result = self.cli(server, *args, timeout=timeout)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result.stdout
+
+    def cli_fails(self, server, *args, message):
+        result = self.cli(server, *args)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(message, result.stderr)
 
 
 class ClusterTests(ClusterTestCase):
@@ -694,6 +725,59 @@ class ClusterTests(ClusterTestCase):
             standalone.get("/internal/cluster/deployments/demo").status_code, 404
         )
 
+    def test_cli_tokens_and_nodes(self):
+        coordinator = self.start_coordinator()
+        printed = self.cli_ok(coordinator, "token", "create")
+        self.assertIn("Expires:    never", printed)
+        self.assertIn("LEMONADE_CLUSTER_JOIN_TOKEN=", printed)
+        self.assertIn("--role worker --controller", printed)
+
+        token = json.loads(self.cli_ok(coordinator, "token", "create", "--json"))
+        self.assertIsNone(token["expires_in_seconds"])
+        self.start_worker(coordinator, token["token"])
+        self.wait_for_state(coordinator, "node-b", "online")
+
+        table = self.cli_ok(coordinator, "nodes").splitlines()
+        self.assertTrue(table[0].startswith("NAME"), table)
+        rows = {line.split()[0]: line.split() for line in table[1:]}
+        self.assertEqual(rows["node-a"][1:2], ["coordinator"])
+        self.assertEqual(rows["node-b"][1:4], ["worker", HOST, "online"])
+        nodes = json.loads(self.cli_ok(coordinator, "nodes", "--json"))["nodes"]
+        self.assertEqual([n["name"] for n in nodes], ["node-a", "node-b"])
+
+        timed = json.loads(
+            self.cli_ok(coordinator, "token", "create", "--ttl", "60", "--json")
+        )
+        self.assertEqual(timed["expires_in_seconds"], 60)
+        self.cli_ok(coordinator, "token", "revoke", token["token"])
+        self.cli_fails(
+            coordinator, "token", "revoke", token["token"], message="no live join token"
+        )
+
+    def test_cli_errors(self):
+        coordinator = self.start_coordinator()
+        for command in ("status", "stop"):
+            with self.subTest(command=command):
+                self.cli_fails(
+                    coordinator, command, "nope", message="no deployment named 'nope'"
+                )
+        self.cli_fails(
+            coordinator,
+            "deploy",
+            "owner/model",
+            "--nodes",
+            "node-b",
+            "--ctx-size",
+            "512",
+            message="pass --name",
+        )
+        standalone = self.start(label="standalone")
+        for args in (("nodes",), ("status", "demo"), ("token", "create")):
+            with self.subTest(args=args):
+                self.cli_fails(
+                    standalone, *args, message="is not a cluster coordinator"
+                )
+
     def test_admin_key_guards_the_deployment_route(self):
         key = "cluster-test-admin-key"
         server = self.start(
@@ -908,6 +992,52 @@ class DeploymentTests(ClusterTestCase):
         r = coordinator.post(path, self.request())
         self.assertEqual(r.status_code, 409, r.text)
 
+    def test_cli_deploy_status_and_stop(self):
+        coordinator, _ = self.start_cluster()
+        deploy = [
+            "deploy",
+            DEPLOY_MODEL,
+            "--nodes",
+            "node-b",
+            "--ctx-size",
+            "512",
+            "--llamacpp",
+            deploy_backend(),
+            "--llamacpp-args",
+            "--no-warmup --chat-template chatml",
+        ]
+        printed = self.cli_ok(coordinator, *deploy, timeout=DEPLOY_TIMEOUT)
+        alias = f"cluster.{DEPLOY_MODEL}"
+        self.assertIn("  serving", printed)
+        self.assertIn(alias, printed)
+        self.assertIn(alias, self.model_ids(coordinator))
+
+        status = json.loads(self.cli_ok(coordinator, "status", DEPLOY_MODEL, "--json"))
+        self.assertEqual(status["state"], "serving")
+        self.assertIn("--no-warmup", status["head_args"])
+        shown = self.cli_ok(coordinator, "status", DEPLOY_MODEL)
+        self.assertIn(f"Serves as: {alias}", shown)
+        self.assertRegex(shown, r"node-b\s+worker\s+ready\s+" + re.escape(HOST))
+
+        self.cli_fails(coordinator, *deploy, "--name", "second", message="active")
+
+        printed = self.cli_ok(coordinator, "stop", DEPLOY_MODEL)
+        self.assertIn("  stopped", printed)
+        self.assertNotIn("  serving", printed)
+        self.assertNotIn(alias, self.model_ids(coordinator))
+        self.assertIn("Stopped.", self.cli_ok(coordinator, "stop", DEPLOY_MODEL))
+
+        self.cli_fails(
+            coordinator,
+            "deploy",
+            "No-Such-Model",
+            "--nodes",
+            "node-b",
+            "--ctx-size",
+            "512",
+            message="No-Such-Model",
+        )
+
     def rpc_pid(self, worker):
         pid_file = os.path.join(worker.root, "cache", "cluster", "rpc-server.pid")
         with open(pid_file, encoding="utf-8") as f:
@@ -1090,11 +1220,18 @@ class ChildSupervisorTests(unittest.TestCase):
 
 
 def parse_args():
-    global _LEMOND_BINARY
+    global _LEMOND_BINARY, _CLI_BINARY
     parser = argparse.ArgumentParser(description="Cluster mode tests")
     parser.add_argument("--lemond-binary", type=str, default=None)
+    parser.add_argument(
+        "--cli-binary",
+        type=str,
+        default=None,
+        help="lemonade CLI (default: next to the lemond binary)",
+    )
     args, unknown = parser.parse_known_args()
     _LEMOND_BINARY = args.lemond_binary
+    _CLI_BINARY = args.cli_binary
     return unknown
 
 

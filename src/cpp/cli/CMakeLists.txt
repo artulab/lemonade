@@ -26,6 +26,7 @@ set(COMMON_SOURCES
     bench_comparison.cpp
     bench_sysinfo.cpp
     chat_repl.cpp
+    cluster_commands.cpp
     ../server/recipe_options.cpp
     ../server/utils/process_manager.cpp
     ../server/utils/path_utils.cpp

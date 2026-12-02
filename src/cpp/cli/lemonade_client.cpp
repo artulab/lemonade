@@ -140,7 +140,7 @@ static void assert_http_ok(const httplib::Result& res) {
         throw std::runtime_error(
             "Unauthorized (401): the server requires a valid API key.\n"
             "Use --api-key KEY or LEMONADE_API_KEY.");
-    } else if (res->status != 200) {
+    } else if (res->status < 200 || res->status >= 300) {
         throw HttpError(res->status, res->body,
                         "Request failed: " + std::to_string(res->status));
     }
@@ -404,21 +404,13 @@ int LemonadeClient::update_models(const std::vector<std::string>& models, bool c
         }
 
         auto post_sync = [this](const json& body) -> json {
-            try {
-                std::string resp = make_request(
-                    "/internal/models/sync",
-                    "POST",
-                    body.dump(),
-                    "application/json",
-                    DEFAULT_CONNECTION_TIMEOUT_MS,
-                    LONG_TIMEOUT_MS);
-                return json::parse(resp);
-            } catch (const HttpError& e) {
-                if (e.status_code() == 202 && !e.response_body().empty()) {
-                    return json::parse(e.response_body());
-                }
-                throw;
-            }
+            return json::parse(make_request(
+                "/internal/models/sync",
+                "POST",
+                body.dump(),
+                "application/json",
+                DEFAULT_CONNECTION_TIMEOUT_MS,
+                LONG_TIMEOUT_MS));
         };
 
         auto is_failed_result = [](const json& res) -> bool {
