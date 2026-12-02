@@ -249,6 +249,14 @@ bool Router::is_watchdog_reset_response(const json& response) const {
 
 bool Router::reload_model_after_watchdog_reset(const std::string& requested_model, const RecipeOptions& options, uint64_t failed_instance_id) {
     try {
+        {
+            std::lock_guard<std::mutex> lock(load_mutex_);
+            if (failed_instance_id != 0 && no_reload_instances_.count(failed_instance_id)) {
+                LOG(INFO, "Router") << "Not reloading " << requested_model
+                                    << ": its backend was stopped on purpose" << std::endl;
+                return false;
+            }
+        }
         LOG(WARNING, "Router") << "Reloading model after backend watchdog reset: "
                                 << requested_model << std::endl;
         const std::string canonical_model_name = resolve_model_name(requested_model);
@@ -1515,6 +1523,17 @@ bool Router::is_model_loaded(const std::string& model_name) const {
     std::lock_guard<std::mutex> lock(load_mutex_);
     auto* server = find_server_by_model_name(resolve_model_name(model_name));
     return server != nullptr && server->is_backend_alive();
+}
+
+bool Router::reset_backend(const std::string& model_name, const std::string& reason) {
+    std::lock_guard<std::mutex> lock(load_mutex_);
+    auto* server = find_server_by_model_name(resolve_model_name(model_name));
+    if (!server) {
+        return false;
+    }
+    no_reload_instances_.insert(server->get_instance_id());
+    server->request_backend_reset_from_watchdog(reason);
+    return true;
 }
 
 RecipeOptions Router::resolve_effective_options(const ModelInfo& model_info,

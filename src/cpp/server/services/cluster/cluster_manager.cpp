@@ -300,16 +300,19 @@ void ClusterManager::run(Deployment& d) {
     try {
         prepare(d);
         start_head(d);
-        {
-            std::unique_lock<std::mutex> lock(mutex_);
-            d.status.state = DeploymentState::Serving;
-            d.status.updated = std::chrono::system_clock::now();
-            LOG(INFO, "Cluster") << "Deployment '" << d.spec.name << "' is serving as "
-                                 << d.status.alias << std::endl;
-            d.wake.wait(lock, [&d] { return d.stop_requested.load(); });
+        const std::string problem = serve(d);
+        if (problem.empty()) {
+            stop_everything(d);
+            set_state(d, DeploymentState::Stopped);
+            return;
         }
-        stop_everything(d);
-        set_state(d, DeploymentState::Stopped);
+        LOG(ERROR, "Cluster") << "Deployment '" << d.spec.name << "' failed: " << problem << std::endl;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            d.status.error = problem;
+        }
+        stop_everything(d, true);
+        set_state(d, DeploymentState::Failed);
     } catch (const std::exception& e) {
         const bool cancelled = d.stop_requested;
         if (!cancelled) {
@@ -320,6 +323,54 @@ void ClusterManager::run(Deployment& d) {
         stop_everything(d);
         set_state(d, cancelled ? DeploymentState::Stopped : DeploymentState::Failed);
     }
+}
+
+std::string ClusterManager::serve(Deployment& d) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        d.status.state = DeploymentState::Serving;
+        d.status.updated = std::chrono::system_clock::now();
+    }
+    LOG(INFO, "Cluster") << "Deployment '" << d.spec.name << "' is serving as " << d.status.alias
+                         << std::endl;
+    while (true) {
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            if (d.wake.wait_for(lock, options_.wait_slice, [&d] { return d.stop_requested.load(); })) {
+                return "";
+            }
+        }
+        std::string problem = health_problem(d);
+        if (!problem.empty()) {
+            return problem;
+        }
+    }
+}
+
+// No automatic restart: a lost worker fails the deployment, and a new deploy
+// request starts it again.
+std::string ClusterManager::health_problem(const Deployment& d) {
+    registry_.expire();
+    const std::vector<NodeInfo> nodes = registry_.list();
+    for (const auto& planned : d.status.nodes) {
+        if (planned.local) continue;
+        auto it = std::find_if(nodes.begin(), nodes.end(),
+                               [&](const NodeInfo& n) { return n.id == planned.node_id; });
+        if (it == nodes.end() || it->state != NodeState::Online) {
+            return "node '" + planned.name + "' went offline";
+        }
+        // A missing entry is normal until the worker's first poll after rpc_start.
+        const json& processes = it->status.contains("processes") ? it->status["processes"] : json::array();
+        for (const auto& p : processes) {
+            if (p.is_object() && p.value("type", "") == "rpc_start" && !p.value("running", true)) {
+                return "the RPC server on node '" + planned.name + "' exited";
+            }
+        }
+    }
+    if (!hooks_.is_loaded(d.spec.model)) {
+        return "the model is no longer loaded on the coordinator";
+    }
+    return "";
 }
 
 void ClusterManager::prepare(Deployment& d) {
@@ -398,7 +449,7 @@ void ClusterManager::start_head(Deployment& d) {
     d.alias_set = true;
 }
 
-void ClusterManager::stop_everything(Deployment& d) {
+void ClusterManager::stop_everything(Deployment& d, bool reset_head) {
     set_state(d, DeploymentState::Stopping);
     if (d.alias_set) {
         try {
@@ -407,6 +458,15 @@ void ClusterManager::stop_everything(Deployment& d) {
             LOG(WARNING, "Cluster") << "Could not remove " << d.status.alias << ": " << e.what() << std::endl;
         }
         d.alias_set = false;
+    }
+    // After a lost worker the head can hold requests that never return; a plain
+    // unload would wait for them.
+    if (d.head_loaded && reset_head) {
+        try {
+            hooks_.reset_head(d.spec.model, d.status.error);
+        } catch (const std::exception& e) {
+            LOG(WARNING, "Cluster") << "Could not reset " << d.spec.model << ": " << e.what() << std::endl;
+        }
     }
     if (d.head_loaded) {
         try {

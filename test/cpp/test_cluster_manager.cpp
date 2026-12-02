@@ -58,6 +58,7 @@ class FakeWorker {
 public:
     std::function<OperationResult(const Operation&)> respond;
     std::atomic<bool> silent{false};  // stops heartbeating and answering
+    std::atomic<bool> rpc_running{true};  // what the worker reports for its RPC server
 
     FakeWorker(NodeRegistry& registry, const std::string& token, const std::string& name,
                const std::string& address)
@@ -93,14 +94,20 @@ private:
                 std::this_thread::sleep_for(10ms);
                 continue;
             }
-            registry_.heartbeat(id_, json::object(), results);
+            json processes = json::array();
+            if (serving_) {
+                processes.push_back({{"type", "rpc_start"}, {"running", rpc_running.load()}});
+            }
+            registry_.heartbeat(id_, {{"processes", processes}}, results);
             results.clear();
             for (const auto& op : registry_.take_operations(id_, 20ms)) {
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
                     received_.push_back(op);
                 }
-                results.push_back(respond(op));
+                OperationResult r = respond(op);
+                if (r.ok) serving_ = op.type == "rpc_start";
+                results.push_back(r);
             }
         }
     }
@@ -109,6 +116,7 @@ private:
     std::string address_;
     std::string id_;
     std::atomic<bool> done_{false};
+    bool serving_ = false;
     std::mutex mutex_;
     std::vector<Operation> received_;
     std::thread thread_;
@@ -122,6 +130,12 @@ struct FakeHooks {
     std::vector<std::string> removed_aliases;
     std::atomic<bool> fail_load{false};
     std::atomic<bool> block_load{false};
+    std::atomic<bool> loaded{false};
+    std::vector<std::string> events;  // remove_alias, reset, unload in call order
+    int loads_seen() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return static_cast<int>(loads.size());
+    }
 
     ClusterHooks hooks() {
         ClusterHooks h;
@@ -142,10 +156,18 @@ struct FakeHooks {
             }
             while (block_load && !(cancel && *cancel)) std::this_thread::sleep_for(5ms);
             if (fail_load) throw std::runtime_error("llama-server exited");
+            loaded = true;
         };
         h.unload = [this](const std::string& model) {
             std::lock_guard<std::mutex> lock(mutex);
             unloads.push_back(model);
+            events.push_back("unload");
+            loaded = false;
+        };
+        h.is_loaded = [this](const std::string&) { return loaded.load(); };
+        h.reset_head = [this](const std::string&, const std::string&) {
+            std::lock_guard<std::mutex> lock(mutex);
+            events.push_back("reset");
         };
         h.set_alias = [this](const std::string& alias, const std::string& target) {
             std::lock_guard<std::mutex> lock(mutex);
@@ -155,6 +177,7 @@ struct FakeHooks {
             std::lock_guard<std::mutex> lock(mutex);
             aliases.erase(alias);
             removed_aliases.push_back(alias);
+            events.push_back("remove_alias");
         };
         return h;
     }
@@ -462,6 +485,63 @@ static void test_shutdown_stops_the_active_deployment() {
     check(!rejection([&] { f.manager->deploy(spec()); }).empty(), "deploy is refused after shutdown");
 }
 
+static void test_worker_lost_while_serving() {
+    Fixture f;
+    f.manager->deploy(spec());
+    f.wait_state("demo", DeploymentState::Serving);
+    f.c->silent = true;
+    f.age_past_lease();
+    check(f.wait_state("demo", DeploymentState::Failed, 2000ms), "a worker lost while serving fails the deployment");
+    auto s = *f.manager->status("demo");
+    check(s.error.find("node-c") != std::string::npos && s.error.find("offline") != std::string::npos,
+          "the error names the lost node");
+    check(s.nodes[2].state == "cleanup_pending" && s.nodes[1].state == "stopped" && f.b->count("rpc_stop") == 1,
+          "the remaining worker is stopped; the lost one is cleanup_pending");
+    std::lock_guard<std::mutex> lock(f.fakes.mutex);
+    check(f.fakes.events == std::vector<std::string>({"remove_alias", "reset", "unload"}),
+          "the alias goes first, then the head is reset, then unloaded");
+}
+
+static void test_rpc_server_exit_while_serving() {
+    Fixture f;
+    f.manager->deploy(spec());
+    f.wait_state("demo", DeploymentState::Serving);
+    std::this_thread::sleep_for(100ms);
+    f.c->rpc_running = false;
+    check(f.wait_state("demo", DeploymentState::Failed, 2000ms), "an exited RPC server fails the deployment");
+    auto s = *f.manager->status("demo");
+    check(s.error.find("RPC server on node 'node-c' exited") != std::string::npos, "the error says which server exited");
+    check(s.nodes[2].state == "stopped" && f.c->count("rpc_stop") == 1,
+          "a reachable worker still gets rpc_stop and ends stopped");
+}
+
+static void test_head_unloaded_while_serving() {
+    Fixture f;
+    f.manager->deploy(spec());
+    f.wait_state("demo", DeploymentState::Serving);
+    const int loads_before = f.fakes.loads_seen();
+    f.fakes.loaded = false;
+    check(f.wait_state("demo", DeploymentState::Failed, 2000ms), "a head that is no longer loaded fails the deployment");
+    check(f.manager->status("demo")->error.find("no longer loaded") != std::string::npos,
+          "the error says the model is no longer loaded");
+    std::lock_guard<std::mutex> lock(f.fakes.mutex);
+    check(f.fakes.aliases.empty(), "the alias is removed so requests cannot load the model alone");
+    check(static_cast<int>(f.fakes.loads.size()) == loads_before, "a failed deployment is not restarted");
+}
+
+static void test_normal_stop_does_not_reset_the_head() {
+    Fixture f;
+    f.manager->deploy(spec());
+    f.wait_state("demo", DeploymentState::Serving);
+    std::this_thread::sleep_for(100ms);
+    f.manager->stop("demo");
+    f.wait_state("demo", DeploymentState::Stopped);
+    std::lock_guard<std::mutex> lock(f.fakes.mutex);
+    check(f.fakes.events == std::vector<std::string>({"remove_alias", "unload"}),
+          "a requested stop lets requests finish: no reset");
+    check(f.manager->status("demo")->error.empty(), "a requested stop leaves no error");
+}
+
 int main() {
     test_happy_path_and_stop();
     test_refusals();
@@ -474,6 +554,10 @@ int main() {
     test_flash_attention_rule();
     test_unconfirmed_stop();
     test_shutdown_stops_the_active_deployment();
+    test_worker_lost_while_serving();
+    test_rpc_server_exit_while_serving();
+    test_head_unloaded_while_serving();
+    test_normal_stop_does_not_reset_the_head();
     std::printf("\n%d passed, %d failed\n", passed, failures);
     return failures == 0 ? 0 : 1;
 }

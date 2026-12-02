@@ -87,6 +87,11 @@ struct ClusterHooks {
     // options: {ctx_size, llamacpp_backend, llamacpp_args}
     std::function<void(const std::string& model, const json& options, std::atomic<bool>* cancel)> load;
     std::function<void(const std::string& model)> unload;
+    // Whether the model's head process is loaded and alive.
+    std::function<bool(const std::string& model)> is_loaded;
+    // Stops the head's process at once, so requests stuck on a lost worker fail
+    // now instead of holding up the unload that follows.
+    std::function<void(const std::string& model, const std::string& reason)> reset_head;
     std::function<void(const std::string& alias, const std::string& target)> set_alias;  // Throws on failure
     std::function<void(const std::string& alias)> remove_alias;
 };
@@ -145,7 +150,10 @@ private:
     void run(Deployment& d);
     void prepare(Deployment& d);
     void start_head(Deployment& d);
-    void stop_everything(Deployment& d);
+    // Returns why a serving deployment must fail, or "" when it was asked to stop.
+    std::string serve(Deployment& d);
+    std::string health_problem(const Deployment& d);
+    void stop_everything(Deployment& d, bool reset_head = false);
     std::optional<OperationResult> wait_for(Deployment& d, const std::string& op_id,
                                             std::chrono::seconds timeout, bool cancellable);
     void set_state(Deployment& d, DeploymentState state);

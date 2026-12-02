@@ -210,6 +210,12 @@ public:
 
     bool is_model_loaded(const std::string& model_name) const;
 
+    // Stops the model's backend process at once, as the watchdog does for a hung
+    // backend, so requests stuck in it fail now and a following unload_model()
+    // waits a bounded time. Unlike a watchdog reset, the backend is not reloaded
+    // for the requests it fails. Returns false when the model is not loaded.
+    bool reset_backend(const std::string& model_name, const std::string& reason);
+
     RecipeOptions get_model_recipe_options(const std::string& model_name) const;
 
     ModelType get_model_type(const std::string& model_name = "") const;
@@ -307,6 +313,9 @@ private:
 
     // Concurrency control for load operations
     mutable std::mutex load_mutex_;              // Protects loading state and loaded_servers_
+    // Backends stopped through reset_backend(), which the watchdog recovery
+    // must not reload. Guarded by load_mutex_.
+    std::set<uint64_t> no_reload_instances_;
     bool is_loading_ = false;                    // True when a load operation is in progress
     std::condition_variable load_cv_;            // Signals when load completes
 

@@ -239,6 +239,10 @@ Server::Server(std::shared_ptr<RuntimeConfig> config,
                                 LoadPurpose::UserInference, cancel);
         };
         hooks.unload = [this](const std::string& model) { router_->unload_model(model); };
+        hooks.is_loaded = [this](const std::string& model) { return router_->is_model_loaded(model); };
+        hooks.reset_head = [this](const std::string& model, const std::string& reason) {
+            router_->reset_backend(model, "cluster deployment failed: " + reason);
+        };
         hooks.set_alias = [this](const std::string& alias, const std::string& target) {
             // /v1/models lists an alias only when it points at the public name,
             // which a canonical user.* name is not.

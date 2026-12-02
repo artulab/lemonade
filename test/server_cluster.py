@@ -13,6 +13,7 @@ import ctypes
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -907,12 +908,40 @@ class DeploymentTests(ClusterTestCase):
         r = coordinator.post(path, self.request())
         self.assertEqual(r.status_code, 409, r.text)
 
-    def test_killed_worker_takes_its_rpc_server_along(self):
-        coordinator, worker = self.start_cluster()
-        self.deploy_and_serve(coordinator)
+    def rpc_pid(self, worker):
         pid_file = os.path.join(worker.root, "cache", "cluster", "rpc-server.pid")
         with open(pid_file, encoding="utf-8") as f:
-            rpc_pid = int(f.readline())
+            return int(f.readline())
+
+    def chat(self, coordinator, max_tokens=8, timeout=120, stream=False):
+        return requests.post(
+            coordinator.url("/api/v1/chat/completions"),
+            json={
+                "model": "cluster.e2e",
+                "messages": [{"role": "user", "content": "Once upon a time"}],
+                "max_tokens": max_tokens,
+                "stream": stream,
+            },
+            timeout=timeout,
+            stream=stream,
+        )
+
+    def assert_failed_cleanly(self, coordinator, cause):
+        status = self.wait_deployment(coordinator, ("failed",), timeout=30)
+        self.assertIn(cause, status["error"])
+        self.assertNotIn("cluster.e2e", self.model_ids(coordinator))
+        started = time.time()
+        r = self.chat(coordinator, timeout=30)
+        self.assertNotEqual(r.status_code, 200, r.text)
+        self.assertLess(time.time() - started, 10)
+        health = coordinator.get("/api/v1/health").json()
+        self.assertEqual(health["all_models_loaded"], [], "the head is still loaded")
+        return status
+
+    def test_killed_worker_fails_the_deployment(self):
+        coordinator, worker = self.start_cluster()
+        self.deploy_and_serve(coordinator)
+        rpc_pid = self.rpc_pid(worker)
         self.assertTrue(process_alive(rpc_pid))
 
         worker.proc.kill()
@@ -921,10 +950,64 @@ class DeploymentTests(ClusterTestCase):
             lambda: not process_alive(rpc_pid),
             message="the RPC server to exit with its worker",
         )
-
-        self.assertEqual(self.delete(coordinator).status_code, 202)
-        status = self.wait_deployment(coordinator, ("stopped",), timeout=60)
+        status = self.assert_failed_cleanly(coordinator, "went offline")
         self.assertEqual(status["nodes"][0]["state"], "cleanup_pending")
+        self.assertEqual(self.delete(coordinator).status_code, 202)
+
+    def test_exited_rpc_server_fails_the_deployment(self):
+        coordinator, worker = self.start_cluster()
+        self.deploy_and_serve(coordinator)
+        os.kill(self.rpc_pid(worker), signal.SIGTERM)
+        status = self.assert_failed_cleanly(coordinator, "exited")
+        self.assertEqual(status["nodes"][0]["state"], "stopped")
+        self.assertIsNone(worker.proc.poll(), "the worker keeps running")
+
+    @unittest.skipUnless(os.name == "posix", "needs SIGSTOP")
+    def test_frozen_worker_does_not_hang_requests(self):
+        # A frozen worker keeps its sockets open, like a machine that lost power
+        # or network: the head's request waits on it with no disconnect.
+        coordinator, worker = self.start_cluster()
+        self.deploy_and_serve(coordinator)
+        frozen = [worker.proc.pid, self.rpc_pid(worker)]
+        for pid in frozen:
+            os.kill(pid, signal.SIGSTOP)
+        try:
+            outcome = {}
+
+            def request():
+                started = time.time()
+                try:
+                    outcome["status"] = self.chat(
+                        coordinator, max_tokens=64
+                    ).status_code
+                except requests.RequestException as e:
+                    outcome["error"] = str(e)
+                outcome["seconds"] = time.time() - started
+
+            caller = threading.Thread(target=request)
+            caller.start()
+            self.wait_deployment(coordinator, ("failed",), timeout=30)
+            caller.join(timeout=60)
+            self.assertFalse(
+                caller.is_alive(), "the request still hangs after the failure"
+            )
+            self.assertNotEqual(outcome.get("status"), 200, outcome)
+            self.assertLess(outcome["seconds"], 20, outcome)
+        finally:
+            for pid in frozen:
+                os.kill(pid, signal.SIGCONT)
+
+    def test_cancelled_request_leaves_the_deployment_serving(self):
+        coordinator, _ = self.start_cluster()
+        self.deploy_and_serve(coordinator)
+        r = self.chat(coordinator, max_tokens=256, stream=True)
+        self.assertEqual(r.status_code, 200)
+        next(r.iter_lines())
+        r.close()
+        time.sleep(2)
+        self.assertEqual(self.deployment(coordinator)["state"], "serving")
+        r = self.chat(coordinator)
+        self.assertEqual(r.status_code, 200, r.text)
 
 
 @unittest.skipUnless(
