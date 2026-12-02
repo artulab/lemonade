@@ -455,6 +455,21 @@ DISTINCT_ARGUMENTS = {
     frozenset(members): reason
     for reason, members in [
         (
+            "A deployment's model must use llama.cpp and is loaded across cluster nodes "
+            "when the deployment starts, not on first use",
+            [
+                "routes/cluster/deployments_create.cpp:kModel",
+                "routes/shared_args.cpp:model_loading::kModel",
+            ],
+        ),
+        (
+            "One names a deployment, served as cluster.<name>; the other names a node",
+            [
+                "routes/cluster/deployments_create.cpp:kName",
+                "routes/cluster/enroll.cpp:kName",
+            ],
+        ),
+        (
             "A cluster node id from enrollment; the jobs routes' id names a job",
             [
                 "routes/cluster/poll.cpp:kId",

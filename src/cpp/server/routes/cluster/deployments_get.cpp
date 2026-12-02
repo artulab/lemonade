@@ -1,5 +1,6 @@
 #include "lemon/cluster/cluster_manager.h"
 #include "lemon/server/api_route.h"
+#include "lemon/server/shared_args.h"
 
 namespace lemon {
 namespace {
@@ -9,8 +10,7 @@ using ordered_json = nlohmann::ordered_json;
 
 const RouteError kDeploymentNotFound{404, "deployment_not_found", "No deployment is named `name`"};
 
-const RouteArg kName{"name", ArgIn::Path, {{"type", "string"}}, true, Support::Available,
-                     "The deployment name; it is served as the model `cluster.<name>`."};
+using cluster_routes::kDeploymentName;
 
 class ClusterDeploymentGetRoute : public ApiRoute {
 public:
@@ -32,7 +32,7 @@ public:
             "(the model loading on the coordinator), `serving`, `stopping`, then `stopped` or "
             "`failed`. A finished deployment stays readable until a new one takes its name.",
         };
-        s.args = {kName};
+        s.args = {kDeploymentName};
 
         RouteResponse response;
         response.format = ResponseFormat::Json;
@@ -74,7 +74,7 @@ public:
     }
 
     void handle(RouteRequest& req, httplib::Response& res) override {
-        const std::string name = req.value(kName, "");
+        const std::string name = req.value(kDeploymentName, "");
         auto status = ctx_.cluster_manager->status(name);
         if (!status) {
             write_openai_error(res, kDeploymentNotFound, "No deployment named '" + name + "'");

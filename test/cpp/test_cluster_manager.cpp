@@ -129,8 +129,9 @@ struct FakeHooks {
             if (model == "Unknown") throw std::runtime_error("not in the registry");
             return model == "Image-Model" ? "sd-cpp" : "llamacpp";
         };
-        h.resolve_backend = [](const std::string&, const std::string& option) {
-            return option == "rocm" ? std::string("rocm-stable") : (option.empty() ? "vulkan" : option);
+        h.resolve_backend = [](const std::string& model, const std::string& option) {
+            if (option.empty()) return std::string(model == "System-Default-Model" ? "system" : "vulkan");
+            return option == "rocm" ? std::string("rocm-stable") : option;
         };
         h.is_container_backend = [](const std::string& backend) { return backend == "halobox"; };
         h.prepare_local_backend = [](const std::string&, const std::atomic<bool>&) { return std::string("b100"); };
@@ -295,6 +296,10 @@ static void test_refusals() {
         {"engine_options not an object", [](DeploymentSpec& s) { s.engine_options = json::array(); }, Kind::Invalid},
         {"container backend", [](DeploymentSpec& s) { s.engine_options["llamacpp_backend"] = "halobox"; }, Kind::Invalid},
         {"system backend", [](DeploymentSpec& s) { s.engine_options["llamacpp_backend"] = "system"; }, Kind::Invalid},
+        {"a default backend of system", [](DeploymentSpec& s) {
+             s.engine_options = json::object();
+             s.model = "System-Default-Model";
+         }, Kind::Invalid},
         {"--rpc in llamacpp_args", [](DeploymentSpec& s) { s.engine_options["llamacpp_args"] = "--rpc=x:1"; }, Kind::Invalid},
         {"unknown node", [](DeploymentSpec& s) { s.nodes = {"node-b", "node-z"}; }, Kind::Invalid},
         {"duplicate node", [](DeploymentSpec& s) { s.nodes = {"node-b", "node-b"}; }, Kind::Invalid},
@@ -323,6 +328,17 @@ static void test_refusals() {
     check(rejection([&] { f.manager->deploy(spec()); }, &kind).find("offline") != std::string::npos &&
               kind == Kind::Conflict,
           "an offline node is a conflict");
+}
+
+static void test_default_backend_message() {
+    Fixture f;
+    DeploymentSpec s = spec();
+    s.engine_options = json::object();
+    s.model = "System-Default-Model";
+    const std::string error = rejection([&] { f.manager->deploy(s); });
+    check(error.find("default") != std::string::npos &&
+              error.find("engine_options.llamacpp_backend") != std::string::npos,
+          "a refused default backend says how to choose another");
 }
 
 static void test_failed_rpc_start_cleans_up() {
@@ -408,6 +424,9 @@ static void test_flash_attention_rule() {
                   s.notes.size() == 1,
               "ROCm turns flash attention off and says so");
         check(f.b->received()[0].args["backend"] == "rocm-stable", "workers get the resolved backend");
+        std::lock_guard<std::mutex> lock(f.fakes.mutex);
+        check(f.fakes.loads[0]["options"]["llamacpp_backend"] == "rocm",
+              "the head load gets the backend as requested, which it resolves itself");
     }
     {
         Fixture f;
@@ -446,6 +465,7 @@ static void test_shutdown_stops_the_active_deployment() {
 int main() {
     test_happy_path_and_stop();
     test_refusals();
+    test_default_backend_message();
     test_failed_rpc_start_cleans_up();
     test_failed_load_cleans_up();
     test_stop_while_preparing();

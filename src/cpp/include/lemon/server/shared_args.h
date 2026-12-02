@@ -84,6 +84,7 @@ extern const RouteArg kId;
 
 namespace cluster_routes {
 extern const RouteArg kJoinToken;
+extern const RouteArg kDeploymentName;
 } // namespace cluster_routes
 
 namespace inference {

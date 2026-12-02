@@ -9,6 +9,7 @@ Usage:
 """
 
 import argparse
+import ctypes
 import os
 import re
 import shutil
@@ -79,6 +80,25 @@ def isolated_env(extra=None):
     return env
 
 
+def process_alive(pid):
+    if os.name == "nt":
+        kernel32 = ctypes.windll.kernel32
+        # SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+        handle = kernel32.OpenProcess(0x00100000 | 0x1000, False, pid)
+        if not handle:
+            return False
+        alive = kernel32.WaitForSingleObject(handle, 0) == 0x102  # WAIT_TIMEOUT
+        kernel32.CloseHandle(handle)
+        return alive
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 def lemond_version():
     out = subprocess.run(
         [find_lemond_binary(), "--version"],
@@ -94,7 +114,14 @@ class LemondProcess:
     """One lemond on a free port with its own temporary cache and config dirs."""
 
     def __init__(
-        self, args=None, env=None, broadcast=False, label="lemond", port=None, root=None
+        self,
+        args=None,
+        env=None,
+        broadcast=False,
+        label="lemond",
+        port=None,
+        root=None,
+        bin_dir=None,
     ):
         self.label = label
         self.port = port or free_port()
@@ -105,6 +132,14 @@ class LemondProcess:
         config_dir = os.path.join(self.root, "config")
         os.makedirs(cache_dir, exist_ok=True)
         os.makedirs(config_dir, exist_ok=True)
+        # Backends installed once serve every lemond of the run. Without the
+        # link (no symlink permission on Windows) each installs its own copy.
+        link = os.path.join(cache_dir, "bin")
+        if bin_dir and not os.path.exists(link):
+            try:
+                os.symlink(bin_dir, link, target_is_directory=True)
+            except OSError:
+                pass
         self.log_path = os.path.join(
             self.root, f"lemond-{self.port}-{time.time_ns()}.log"
         )
@@ -191,7 +226,9 @@ class LemondProcess:
         shutil.rmtree(self.root, ignore_errors=True)
 
 
-class ClusterTests(unittest.TestCase):
+class ClusterTestCase(unittest.TestCase):
+    """Starts lemond processes and cleans them up; shared by the cluster tests."""
+
     def setUp(self):
         self.servers = []
         self._problems_before = self._problem_count()
@@ -221,21 +258,34 @@ class ClusterTests(unittest.TestCase):
         )
 
     def start(
-        self, args=None, env=None, broadcast=False, label="lemond", port=None, root=None
+        self,
+        args=None,
+        env=None,
+        broadcast=False,
+        label="lemond",
+        port=None,
+        root=None,
+        bin_dir=None,
     ):
         server = LemondProcess(
-            args, env=env, broadcast=broadcast, label=label, port=port, root=root
+            args,
+            env=env,
+            broadcast=broadcast,
+            label=label,
+            port=port,
+            root=root,
+            bin_dir=bin_dir,
         )
         self.servers.append(server)
         return server
 
-    def start_coordinator(self, port=None, fast=True):
+    def start_coordinator(self, port=None, fast=True, bin_dir=None):
         args = ["--role", "coordinator", "--name", "node-a"]
         if fast:
             args += ["--cluster-poll-seconds", "1", "--cluster-lease-seconds", "3"]
-        return self.start(args, label="coordinator", port=port)
+        return self.start(args, label="coordinator", port=port, bin_dir=bin_dir)
 
-    def start_worker(self, coordinator, token, name="node-b"):
+    def start_worker(self, coordinator, token, name="node-b", bin_dir=None):
         return self.start(
             [
                 "--role",
@@ -247,6 +297,7 @@ class ClusterTests(unittest.TestCase):
             ],
             env={"LEMONADE_CLUSTER_JOIN_TOKEN": token},
             label=name,
+            bin_dir=bin_dir,
         )
 
     def wait_for(self, condition, timeout=15, message="condition"):
@@ -308,6 +359,8 @@ class ClusterTests(unittest.TestCase):
         nodes = server.get("/internal/cluster/nodes").json()["nodes"]
         return next((n for n in nodes if n["name"] == name), None)
 
+
+class ClusterTests(ClusterTestCase):
     def test_coordinator_lists_its_local_node(self):
         server = self.start(["--role", "coordinator", "--name", "node-a"])
         r = server.get("/internal/cluster/nodes")
@@ -356,6 +409,8 @@ class ClusterTests(unittest.TestCase):
                 "cluster.enroll",
                 "cluster.poll",
                 "cluster.deployments_get",
+                "cluster.deployments_create",
+                "cluster.deployments_delete",
             },
         )
         self.assertEqual(removed, set())
@@ -683,6 +738,193 @@ class ClusterTests(unittest.TestCase):
         started = time.time()
         self.assertEqual(server.stop(), 0, server.log_text())
         self.assertLess(time.time() - started, EXIT_TIMEOUT)
+
+
+# The tiny model and the backend download on first use; later deployments in
+# the run reuse them.
+DEPLOY_MODEL = "user.Cluster-Tiny-GGUF"
+DEPLOY_CHECKPOINT = "ggml-org/tiny-llamas:stories15M-q4_0.gguf"
+DEPLOY_TIMEOUT = 900
+_shared_bin_dir = None
+
+
+def deploy_backend():
+    override = os.environ.get("LEMONADE_TEST_CLUSTER_BACKEND")
+    if override:
+        return override
+    return "metal" if sys.platform == "darwin" else "cpu"
+
+
+def shared_bin_dir():
+    global _shared_bin_dir
+    if _shared_bin_dir is None:
+        _shared_bin_dir = os.environ.get("LEMONADE_TEST_BIN_DIR") or tempfile.mkdtemp(
+            prefix="lemonade-cluster-bin-"
+        )
+    return _shared_bin_dir
+
+
+def tearDownModule():
+    if _shared_bin_dir and not os.environ.get("LEMONADE_TEST_BIN_DIR"):
+        shutil.rmtree(_shared_bin_dir, ignore_errors=True)
+
+
+class DeploymentTests(ClusterTestCase):
+    """A coordinator and a worker on 127.0.0.1 run one model together."""
+
+    def start_cluster(self):
+        coordinator = self.start_coordinator(bin_dir=shared_bin_dir())
+        token = self.create_token(coordinator)["token"]
+        worker = self.start_worker(coordinator, token, bin_dir=shared_bin_dir())
+        self.wait_for_state(coordinator, "node-b", "online")
+        r = coordinator.post(
+            "/api/v1/pull",
+            {
+                "model_name": DEPLOY_MODEL,
+                "checkpoint": DEPLOY_CHECKPOINT,
+                "recipe": "llamacpp",
+                "stream": False,
+            },
+            timeout=DEPLOY_TIMEOUT,
+        )
+        self.assertEqual(r.status_code, 200, r.text)
+        return coordinator, worker
+
+    def request(self, name="e2e", nodes=("node-b",), **changes):
+        body = {
+            "name": name,
+            "model": DEPLOY_MODEL,
+            "nodes": list(nodes),
+            "ctx_size": 512,
+            "engine": "llamacpp-rpc",
+            "engine_options": {
+                "llamacpp_backend": deploy_backend(),
+                # The tiny model has no chat template of its own.
+                "llamacpp_args": "--no-warmup --chat-template chatml",
+            },
+        }
+        body.update(changes)
+        return body
+
+    def deployment(self, coordinator, name="e2e"):
+        r = coordinator.get(f"/internal/cluster/deployments/{name}")
+        self.assertEqual(r.status_code, 200, r.text)
+        return r.json()
+
+    def wait_deployment(self, coordinator, states, name="e2e", timeout=DEPLOY_TIMEOUT):
+        def reached():
+            status = self.deployment(coordinator, name)
+            return status if status["state"] in states else None
+
+        return self.wait_for(reached, timeout, f"deployment {name} to reach {states}")
+
+    def deploy_and_serve(self, coordinator, name="e2e"):
+        r = coordinator.post("/internal/cluster/deployments", self.request(name))
+        self.assertEqual(r.status_code, 202, r.text)
+        status = self.wait_deployment(coordinator, ("serving", "failed"), name)
+        self.assertEqual(status["state"], "serving", status["error"])
+        return status
+
+    def delete(self, coordinator, name="e2e"):
+        return requests.delete(
+            coordinator.url(f"/internal/cluster/deployments/{name}"), timeout=10
+        )
+
+    def worker_processes(self, coordinator):
+        return self.node_named(coordinator, "node-b")["status"].get("processes", [])
+
+    def model_ids(self, coordinator):
+        r = coordinator.get("/api/v1/models")
+        self.assertEqual(r.status_code, 200, r.text)
+        return {m["id"] for m in r.json()["data"]}
+
+    def test_deploy_use_and_stop(self):
+        coordinator, _ = self.start_cluster()
+        status = self.deploy_and_serve(coordinator)
+        endpoint = status["nodes"][0]["endpoint"]
+        self.assertTrue(endpoint.startswith(HOST + ":"), status)
+        self.assertIn("cluster.e2e", self.model_ids(coordinator))
+
+        r = coordinator.post(
+            "/api/v1/chat/completions",
+            {
+                "model": "cluster.e2e",
+                "messages": [{"role": "user", "content": "Once upon a time"}],
+                "max_tokens": 8,
+            },
+            timeout=120,
+        )
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertTrue(r.json()["choices"][0]["message"]["content"])
+
+        health = coordinator.get("/api/v1/health").json()
+        args = [
+            m["recipe_options"].get("llamacpp_args", "")
+            for m in health["all_models_loaded"]
+        ]
+        self.assertTrue(any(f"--rpc {endpoint}" in a for a in args), args)
+
+        processes = self.worker_processes(coordinator)
+        self.assertEqual(len(processes), 1, processes)
+        self.assertTrue(processes[0]["running"])
+        self.assertEqual(processes[0]["endpoint"], endpoint)
+
+        self.assertEqual(self.delete(coordinator).status_code, 202)
+        status = self.wait_deployment(coordinator, ("stopped",))
+        self.assertEqual(status["nodes"][0]["state"], "stopped")
+        self.assertNotIn("cluster.e2e", self.model_ids(coordinator))
+        self.wait_for(
+            lambda: not self.worker_processes(coordinator),
+            message="the worker to report no RPC server",
+        )
+        self.assertEqual(self.delete(coordinator).status_code, 202)
+
+    def test_refused_requests(self):
+        coordinator, worker = self.start_cluster()
+        path = "/internal/cluster/deployments"
+        for change in [
+            {"engine": "vllm"},
+            {"model": "No-Such-Model"},
+            {"nodes": ["node-z"]},
+            {"nodes": ["node-a"]},
+        ]:
+            with self.subTest(change=change):
+                r = coordinator.post(path, self.request(**change))
+                self.assertEqual(r.status_code, 400, r.text)
+        missing = self.request()
+        del missing["ctx_size"]
+        self.assertEqual(coordinator.post(path, missing).status_code, 400)
+        self.assertEqual(self.delete(coordinator, "nope").status_code, 404)
+
+        self.deploy_and_serve(coordinator)
+        r = coordinator.post(path, self.request(name="second"))
+        self.assertEqual(r.status_code, 409, r.text)
+        self.delete(coordinator)
+        self.wait_deployment(coordinator, ("stopped",))
+
+        worker.stop()
+        self.wait_for_state(coordinator, "node-b", "offline")
+        r = coordinator.post(path, self.request())
+        self.assertEqual(r.status_code, 409, r.text)
+
+    def test_killed_worker_takes_its_rpc_server_along(self):
+        coordinator, worker = self.start_cluster()
+        self.deploy_and_serve(coordinator)
+        pid_file = os.path.join(worker.root, "cache", "cluster", "rpc-server.pid")
+        with open(pid_file, encoding="utf-8") as f:
+            rpc_pid = int(f.readline())
+        self.assertTrue(process_alive(rpc_pid))
+
+        worker.proc.kill()
+        worker.proc.wait(timeout=EXIT_TIMEOUT)
+        self.wait_for(
+            lambda: not process_alive(rpc_pid),
+            message="the RPC server to exit with its worker",
+        )
+
+        self.assertEqual(self.delete(coordinator).status_code, 202)
+        status = self.wait_deployment(coordinator, ("stopped",), timeout=60)
+        self.assertEqual(status["nodes"][0]["state"], "cleanup_pending")
 
 
 @unittest.skipUnless(

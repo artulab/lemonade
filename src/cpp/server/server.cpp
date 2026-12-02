@@ -207,6 +207,9 @@ Server::Server(std::shared_ptr<RuntimeConfig> config,
             return model_manager_->get_model_info(model).recipe;
         };
         hooks.resolve_backend = [this](const std::string& model, const std::string& option) {
+            if (!option.empty()) {
+                RuntimeConfig::validate_backend_choice("llamacpp", option);
+            }
             const ModelInfo info = model_manager_->get_model_info(model);
             const json request = option.empty() ? json::object() : json{{"llamacpp_backend", option}};
             const json value = router_->resolve_effective_options(info, RecipeOptions(info.recipe, request))
@@ -237,8 +240,10 @@ Server::Server(std::shared_ptr<RuntimeConfig> config,
         };
         hooks.unload = [this](const std::string& model) { router_->unload_model(model); };
         hooks.set_alias = [this](const std::string& alias, const std::string& target) {
+            // /v1/models lists an alias only when it points at the public name,
+            // which a canonical user.* name is not.
             std::string error;
-            if (!model_manager_->set_alias(alias, target, error)) {
+            if (!model_manager_->set_alias(alias, model_manager_->get_public_model_name(target), error)) {
                 throw std::runtime_error("could not create " + alias + ": " + error);
             }
         };

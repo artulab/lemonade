@@ -141,6 +141,8 @@ const RouteArg kId{"id", ArgIn::Path, {{"type", "string"}}, true, Support::Avail
 namespace cluster_routes {
 const RouteArg kJoinToken{"token", ArgIn::JsonBody, {{"type", "string"}}, true, Support::Available,
                           "A join token from `POST /internal/cluster/tokens`."};
+const RouteArg kDeploymentName{"name", ArgIn::Path, {{"type", "string"}}, true, Support::Available,
+                               "The deployment name; it is served as the model `cluster.<name>`."};
 } // namespace cluster_routes
 
 namespace inference {

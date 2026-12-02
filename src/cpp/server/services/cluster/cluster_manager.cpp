@@ -135,6 +135,11 @@ std::unique_ptr<ClusterManager::Deployment> ClusterManager::validate(const Deplo
         throw invalid(e.what());
     }
     if (backend == "system" || hooks_.is_container_backend(backend)) {
+        if (eo.value("llamacpp_backend", "").empty()) {
+            throw invalid("the default llama.cpp backend here is " + backend +
+                          ", which cannot run a cluster deployment; choose one in "
+                          "engine_options.llamacpp_backend, such as vulkan or rocm");
+        }
         throw invalid("llamacpp:" + backend + " cannot run a cluster deployment");
     }
     std::string extra_args = eo.value("llamacpp_args", "");
@@ -160,6 +165,7 @@ std::unique_ptr<ClusterManager::Deployment> ClusterManager::validate(const Deplo
             "flash attention turned off: it crashes llama.cpp's ROCm RPC server");
     }
     d->extra_args = extra_args;
+    d->backend_option = eo.value("llamacpp_backend", "");
 
     if (spec.nodes.empty()) {
         throw invalid("nodes must name at least one worker");
@@ -380,9 +386,10 @@ void ClusterManager::start_head(Deployment& d) {
         std::lock_guard<std::mutex> lock(mutex_);
         d.status.head_args = head_args;
     }
-    const json options = {{"ctx_size", d.spec.ctx_size},
-                          {"llamacpp_backend", d.status.backend},
-                          {"llamacpp_args", head_args}};
+    json options = {{"ctx_size", d.spec.ctx_size}, {"llamacpp_args", head_args}};
+    if (!d.backend_option.empty()) {
+        options["llamacpp_backend"] = d.backend_option;
+    }
     // Unload on cleanup even if loading fails part way.
     d.head_loaded = true;
     hooks_.load(d.spec.model, options, &d.stop_requested);

@@ -130,6 +130,9 @@ private:
         DeploymentSpec spec;
         DeploymentStatus status;
         std::string extra_args;
+        // As requested: the head's load resolves it itself, while workers get
+        // the resolved name (status.backend).
+        std::string backend_option;
         std::atomic<bool> stop_requested{false};
         std::condition_variable wake;
         std::thread thread;
